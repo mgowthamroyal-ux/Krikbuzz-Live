@@ -37,10 +37,20 @@ def _match(row, now):
         "abnormal", "cancelled", "canceled", "postponed", "abandoned"
     }):
         return None
+    home_score = _text(row.get("home_score"), 48) if status != "upcoming" else ""
+    away_score = _text(row.get("away_score"), 48) if status != "upcoming" else ""
+    if status == "finished":
+        # An empty "Finished" row can appear before play. Never infer a result
+        # or switch it to live. Reconsider it on the next provider refresh.
+        if start > now:
+            return None
+        if not (home_score or away_score) and detail.casefold() not in {
+            "abandoned", "match abandoned", "no result", "cancelled", "canceled"
+        }:
+            return None
     return {
         "home": home, "away": away, "time": start.isoformat(),
-        "home_score": _text(row.get("home_score"), 48) if status != "upcoming" else "",
-        "away_score": _text(row.get("away_score"), 48) if status != "upcoming" else "",
+        "home_score": home_score, "away_score": away_score,
         "competition": _text(row.get("competition")) or "Cricket",
         "status": status, "detail": detail,
     }

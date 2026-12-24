@@ -29,6 +29,23 @@ class TestCricketScores(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(groups["upcoming"])
         self.assertFalse(groups["finished"])
 
+    def test_unconfirmed_finals_never_displace_a_valid_fixture(self):
+        bad = row("finished", 13, home_score="-", away_score="-", status_text="Finished")
+        scheduled = row("upcoming", 13)
+        grouped = feed._group([[bad], [scheduled]], NOW)
+        self.assertEqual(grouped["finished"], [])
+        self.assertEqual(grouped["live"], [])
+        self.assertEqual(len(grouped["upcoming"]), 1)
+        self.assertIsNone(feed._match(row("finished", 13, away_score="140/8"), NOW))
+
+    def test_no_scores_rechecked_after_start_without_inventing_a_result(self):
+        missing = row("finished", 10, home_score="—", away_score=None, status_text="Finished")
+        self.assertIsNone(feed._match(missing, NOW))
+        confirmed = dict(missing, home_score="144/6", away_score="145/5")
+        self.assertEqual(feed._group([[missing], [confirmed]], NOW)["finished"][0]["away_score"], "145/5")
+        self.assertEqual(feed._match(dict(missing, status_text="No result"), NOW)["detail"], "No result")
+        self.assertEqual(feed._match(dict(missing, status="live", status_text="Live"), NOW)["status"], "live")
+
     def test_calendar_order_timezone_and_duplicates(self):
         groups = feed._group([[row()], [row("finished", time="2026-12-24T15:30:00+05:30"),
             row("finished", 5), row("finished", 8, away_score=0),
