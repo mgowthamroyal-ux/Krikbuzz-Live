@@ -6,10 +6,11 @@ from pathlib import Path
 import hashlib, json, os, re, secrets, sqlite3, time
 from typing import Literal
 from fastapi import FastAPI, HTTPException, Header, Depends, WebSocket, Query, Request
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
+from cricket_scores import scores as cricket_feed
 
 ROOT=Path(__file__).resolve().parent
 load_dotenv(ROOT/".env")
@@ -233,6 +234,14 @@ async def service_worker():
 @app.get("/api/health")
 async def health():
     return {"status":"ok"}
+
+@app.get("/api/cricket/scores")
+async def cricket_scores():
+    snapshot = await cricket_feed.read()
+    headers = {"Cache-Control": "no-store"}
+    if snapshot is None:
+        raise HTTPException(503, "Cricket scores are temporarily unavailable.", headers=headers)
+    return JSONResponse(snapshot, headers=headers)
 
 class Login(BaseModel):
     email:str=Field(max_length=254)

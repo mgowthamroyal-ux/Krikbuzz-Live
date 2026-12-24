@@ -1,7 +1,7 @@
 /* Krikbuzz Live service worker: caches app shell only; never caches auth, API, or private data. */
 'use strict';
 
-const CACHE_NAME = 'krikbuzz-shell-v1';
+const CACHE_NAME = 'krikbuzz-shell-v2';
 const SHELL_ASSETS = [
   '/',
   '/style.css',

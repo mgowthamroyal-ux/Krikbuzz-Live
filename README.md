@@ -4,6 +4,19 @@ A real-time T20 cricket match centre built for the **AccioJob India AI Open**. O
 
 ---
 
+## Real cricket scores
+
+Start the FastAPI server and open **Live scores** in the desktop header or **Scores** in the mobile navigation. The tabs show live matches, upcoming fixtures and recent results in Indian Standard Time. When no match is live, the Live tab shows the next fixtures or latest results. Close the panel to return to the India vs Australia demo. Predictions, chat, commentary and Ask the Match remain tied to that demo.
+
+[Powered by SportScore](https://sportscore.com/). Keep this credit visible in the scores panel. No separate API key is required. Coverage and timing depend on the provider. Only matches marked live by the provider get a live badge.
+
+- The server combines the cricket widget and UTC calendar days from yesterday through the next two days. Each request returns up to 50 matches. Overlapping fixtures are listed once.
+- The visible panel checks every minute. All viewers share one server cache per worker for 60 seconds. No polling runs when the panel is closed or the tab is hidden.
+- A partial response gets a warning. When both current feeds fail, the server can return a labelled snapshot for up to ten minutes. Without a recent snapshot it returns HTTP 503. The app never substitutes demo scores.
+- The browser can keep the last visible scores on screen during a disconnect. It checks again on reconnect. The real match feed requires an internet connection and is excluded from offline storage and the standalone preview.
+
+---
+
 ## Features
 
 - **Authentication & roles** — Fan signup, login, logout, bearer-token sessions stored as SHA-256 hashes, `scrypt` password hashing with per-user salts, and server-side `fan` / `admin` permissions. Public signup always assigns the `fan` role.
@@ -40,6 +53,7 @@ flowchart LR
     SW["Service Worker (app shell cache only)"]
     IDB["IndexedDB (saved scorecard + seq)"]
     API["FastAPI Server (server.py, 1 worker)"]
+    API -->|"Read-only scores"| Scores["cricket_scores.py · SportScore"]
     Clock["Match Simulator (every 2.8s)"]
     WS["WebSocket Hub (/ws?since=seq)"]
     DB["SQLite WAL (users, sessions, balls, predictions, chat, commentary_cache)"]
@@ -122,6 +136,7 @@ When `AI_URL`, `AI_MODEL`, or `AI_KEY` is missing, `match_ai.ENABLED` stays `Fal
 | `POST` | `/api/auth/signup` | Create a fan account, return bearer token and user |
 | `POST` | `/api/auth/login` | Authenticate user, return bearer token and user |
 | `POST` | `/api/auth/logout` | Revoke the current bearer session |
+| `GET` | `/api/cricket/scores` | Real matches grouped into `live`, `upcoming`, and `finished` with `checked_at`, `partial`, and `stale` |
 | `GET` | `/api/matches` | Match summary with latest delivery snapshot |
 | `GET` | `/api/matches/demo/balls?since=0` | Ordered delivery history after sequence `since` |
 | `POST` | `/api/matches/demo/simulate` | Admin-only extra delivery |
@@ -161,7 +176,7 @@ Interactive HTTP request/response schemas are available at `/docs` on the runnin
 ## Offline PWA & Voice Features
 
 - **Installable PWA:** Includes `dist/manifest.webmanifest` (`display: "standalone"`), `dist/assets/icon-192.png`, `dist/assets/icon-512.png`, `dist/assets/k.svg`, and `apple-touch-icon`.
-- **App-shell caching only:** `dist/sw.js` precaches the static UI, fonts, icons, and images (`krikbuzz-shell-v1`). It never intercepts or caches `/api/*`, `/ws`, non-`GET`, cross-origin, or `Authorization` requests.
+- **App-shell caching only:** `dist/sw.js` precaches the static UI, fonts, icons, and images (`krikbuzz-shell-v2`). It never intercepts or caches `/api/*`, `/ws`, non-`GET`, cross-origin, or `Authorization` requests.
 - **Offline scorecard:** `dist/app.js` saves actual received deliveries (never credentials, tokens, or private user data) to IndexedDB (`krikbuzz-offline`). Reopening offline displays the saved scorecard, an **`OFFLINE`** badge, and the exact last-updated timestamp while disabling predictions, chat, *Ask the Match*, sign-in submit, and admin simulation.
 - **Auto-reconnect:** When connectivity returns, the client cancels backoff timers, reconnects a single WebSocket with `since=<saved_seq>`, restores missed deliveries in order without duplicates, and re-enables online features.
 - **Voice Ask the Match:** When the browser supports `SpeechRecognition` or `webkitSpeechRecognition`, a microphone button populates the *Ask the Match* input using `en-IN` recognition (guarded while offline).
@@ -178,9 +193,9 @@ Run locally with:
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-- **Latest run:** `13 / 14` passed (`TestGeminiOptimization`: `8 / 8` passed; `TestMatch`: `5 / 6` passed).
+- The real scores update passed 21 tests on Python 3.12 in a local rerun. Seven tests in `test_cricket_scores.py` cover feed responses, duplicate matches, caching, connection failures and recovery. These tests use mocked provider responses.
 - **Known test-environment flake:** `starlette 1.11.2` + `Python 3.14` intermittently raises `concurrent.futures._base.CancelledError` inside `TestClient.websocket_connect.__exit__` during teardown on `test_live_and_ordered_replay` / `test_chat_and_questions` (after their assertions execute). Both tests passed individually in prior runs, and live Uvicorn WebSocket connections are unaffected.
-- **Syntax checks:** `node --check dist/app.js` (`0`), `node --check dist/sw.js` (`0`), `py_compile` on all 6 Python modules (`0`).
+- **Syntax checks:** `node --check dist/app.js` (`0`), `node --check dist/sw.js` (`0`), `py_compile` on the Python modules (`0`).
 
 ### Real-time 50-client WebSocket performance test (local loopback `127.0.0.1`)
 

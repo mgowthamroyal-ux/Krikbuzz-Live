@@ -18,6 +18,7 @@
       <button class="brand" aria-label="Krikbuzz Live match centre" data-open="home"></button>
       <nav class="desktop" aria-label="Main">
         <button class="current" data-open="home" aria-current="page">Match Centre</button>
+        <button data-scores aria-haspopup="dialog" hidden><i data-i="Radio"></i> Live scores</button>
         <button data-open="scorecard">Scorecard</button>
         <button data-open="predictions">Predictions</button>
         <button data-open="ranks">Leaderboard</button>
@@ -72,6 +73,7 @@
     </main>
     <nav class="bottom mobile" aria-label="Match navigation">
       <button class="current" data-open="home"><i data-i="SquarePlay"></i>Match</button>
+      <button data-scores aria-haspopup="dialog" hidden><i data-i="Radio"></i>Scores</button>
       <button data-open="predictions"><i data-i="Goal"></i>Predict</button>
       <button data-open="ranks"><i data-i="Trophy"></i>Ranks</button>
       <button data-open="chat"><i data-i="MessageSquareMore"></i>Fan chat</button>
@@ -86,6 +88,23 @@
       <div id="composer"></div>
       <div id="notice" role="status" hidden></div>
       <div class="mobile" id="mobileNav"></div>
+    </div>
+  </dialog>
+  <dialog id="scoresPanel" aria-labelledby="scoresTitle">
+    <div class="scoresHead">
+      <i data-i="Radio"></i><h2 id="scoresTitle">Cricket scores</h2>
+      <button aria-label="Close cricket scores" id="closeScores" autofocus><i data-i="X"></i></button>
+    </div>
+    <div class="scoresTabs" role="group" aria-label="Filter matches">
+      <button data-list="live" aria-pressed="true">Live</button>
+      <button data-list="upcoming" aria-pressed="false">Upcoming</button>
+      <button data-list="finished" aria-pressed="false">Results</button>
+    </div>
+    <p id="scoresStatus" role="status"></p>
+    <div id="scoresList" tabindex="0" role="region" aria-label="Cricket matches"></div>
+    <div class="scoresFoot">
+      <a href="https://sportscore.com/" rel="dofollow noopener" target="_blank">Powered by SportScore</a>
+      <button id="refreshScores" aria-label="Refresh cricket scores"><i data-i="RefreshCw"></i> Refresh</button>
     </div>
   </dialog>
   <div id="toast" role="status" hidden></div>

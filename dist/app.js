@@ -516,3 +516,126 @@ async function init(){
   }
 }
 init();
+
+// A separate, read-only scoreboard. Never write provider data to demo state or IndexedDB.
+if (server && $('#scoresPanel')) {
+  const panel = $('#scoresPanel'), list = $('#scoresList'), statusLine = $('#scoresStatus');
+  const refreshButton = $('#refreshScores'), filters = $$('[data-list]', panel);
+  const clock = new Intl.DateTimeFormat('en-IN', {
+    hour:'numeric', minute:'2-digit', second:'2-digit', hour12:true, timeZone:'Asia/Kolkata'
+  });
+  const startTime = new Intl.DateTimeFormat('en-IN', {
+    day:'numeric', month:'short', hour:'numeric', minute:'2-digit', hour12:true, timeZone:'Asia/Kolkata'
+  });
+  const labels = {live:'Live', upcoming:'Upcoming', finished:'Final'};
+  let snapshot = null, active = 'live', message = '', timer, pending;
+
+  function matchCard(match, old) {
+    const badge = old && match.status === 'live' ? 'Last known' : labels[match.status];
+    const hot = !old && match.status === 'live';
+    const sides = ['home','away'].map(side => {
+      const score = match.status === 'upcoming' ? '' : '<b>'+esc(match[side+'_score'] || '—')+'</b>';
+      return '<div class="scoreSide"><span>'+esc(match[side])+'</span>'+score+'</div>';
+    }).join('');
+    const detail = match.detail && !/^(finished|live|not started|upcoming|final)$/i.test(match.detail)
+      ? ' · '+esc(match.detail) : '';
+    return '<article><div class="scoreMeta"><span>'+esc(match.competition)+'</span>'+
+      '<strong class="'+(hot?'isLive':'')+'">'+badge+'</strong></div>'+sides+
+      '<p class="scoreInfo">'+startTime.format(new Date(match.time))+' IST'+detail+'</p></article>';
+  }
+
+  function showScores() {
+    const old = Boolean(message || snapshot?.stale);
+    const checked = snapshot ? clock.format(new Date(snapshot.checked_at))+' IST' : '';
+    statusLine.classList.toggle('warning', old || Boolean(snapshot?.partial));
+    if (!snapshot) {
+      statusLine.textContent = message || 'Checking for matches…';
+      list.replaceChildren();
+      return;
+    }
+    const note = message || (old ? 'Scores delayed.' : snapshot.partial ? 'Some matches unavailable.' : '');
+    statusLine.textContent = (note ? note+' ' : '')+(old?'Last update ':'Checked ')+checked;
+    let rows = snapshot[active];
+    let intro = '';
+    if (!rows.length) {
+      const empty = {live:'No matches live right now.', upcoming:'No upcoming fixtures listed.',
+        finished:'No recent results listed.'};
+      const unavailable = old || snapshot.partial;
+      intro = '<p class="scoreEmpty">'+(unavailable ? 'No matches available in this view.' : empty[active])+'</p>';
+      if (active === 'live') {
+        const future = snapshot.upcoming.length > 0;
+        rows = (future ? snapshot.upcoming : snapshot.finished).slice(0, 3);
+        if (rows.length) intro += '<h3>'+(future?'Next up':'Latest results')+'</h3>';
+      }
+    }
+    list.innerHTML = intro+rows.map(row => matchCard(row, old)).join('');
+  }
+
+  function pauseScores() {
+    clearTimeout(timer);
+    pending?.abort();
+    pending = null;
+  }
+
+  async function refreshScores() {
+    pauseScores();
+    if (!panel.open || document.hidden) return;
+    refreshButton.disabled = !navigator.onLine;
+    if (!navigator.onLine) {
+      message = 'Offline. Live scores paused.';
+      showScores();
+      return;
+    }
+    refreshButton.disabled = true;
+    const request = pending = new AbortController();
+    const timeout = setTimeout(() => request.abort(), 13000);
+    statusLine.textContent = snapshot ? 'Checking for updates…' : 'Checking for matches…';
+    try {
+      const response = await fetch('/api/cricket/scores', {cache:'no-store', signal:request.signal});
+      if (!response.ok) throw new Error('Scores unavailable');
+      const data = await response.json();
+      if (pending !== request) return;
+      snapshot = data;
+      message = '';
+    } catch {
+      if (pending !== request) return;
+      message = 'Scores unavailable. Retrying in a minute.';
+    } finally {
+      clearTimeout(timeout);
+      if (pending === request) {
+        pending = null;
+        refreshButton.disabled = false;
+        if (message && snapshot && Date.now()-Date.parse(snapshot.checked_at) > 600000) snapshot = null;
+        showScores();
+        timer = setTimeout(refreshScores, 60000);
+      }
+    }
+  }
+
+  function selectScores(filter) {
+    active = filter;
+    filters.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.list === active)));
+    list.scrollTop = 0;
+    showScores();
+  }
+  filters.forEach(button => button.addEventListener('click', () => selectScores(button.dataset.list)));
+  $$('[data-scores]').forEach(button => {
+    button.hidden = false;
+    button.addEventListener('click', () => {
+      panel.showModal();
+      selectScores('live');
+      refreshScores();
+    });
+  });
+  $('#closeScores').addEventListener('click', () => panel.close());
+  panel.addEventListener('close', () => {
+    pauseScores();
+    snapshot = null;
+    message = '';
+    list.replaceChildren();
+  });
+  refreshButton.addEventListener('click', refreshScores);
+  document.addEventListener('visibilitychange', refreshScores);
+  window.addEventListener('online', refreshScores);
+  window.addEventListener('offline', refreshScores);
+}

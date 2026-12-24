@@ -326,3 +326,55 @@ h1,h2,.ball strong,.prompt,#need{transform:scaleX(1.12);transform-origin:left}
  .prediction p:last-child{justify-content:center;color:#c2ccdf;font:italic 700 3.42rem Sports;margin-top:1.3rem;text-align:center;line-height:1.25}
  .prediction .submit{gap:2rem}
 }
+
+/* Real match browser. Keep the original demo and preview layout independent. */
+@media(min-width:761px){
+  html[data-mode="server"] header nav{font-size:max(12px,2.08rem);gap:2.45rem}
+  header [data-scores]{color:var(--lime);white-space:nowrap}
+  header [data-scores] svg{margin-right:.14em;vertical-align:-.14em}
+}
+@media(min-width:761px) and (max-width:880px){
+  html[data-mode="server"] header nav{gap:1.55rem}
+  header [data-scores] svg{display:none}
+}
+#scoresPanel{
+  width:min(620px,94vw);height:min(760px,92dvh);padding:12px 24px 4px;
+  font:16px/1.4 DM,sans-serif;overflow:hidden;border-radius:18px;
+  background:linear-gradient(153deg,#0c2038,#040f1e 50%);color:var(--paper)
+}
+#scoresPanel[open]{display:flex;flex-direction:column}
+.scoresHead,.scoresTabs,.scoresFoot,.scoreMeta,.scoreSide{display:flex;align-items:center;gap:10px}
+.scoresHead,.scoresTabs,.scoresFoot{flex:none}
+.scoresHead{padding:4px 0 12px;color:var(--lime);font-size:29px}
+.scoresHead h2{color:var(--paper);font:italic 700 1.2em/1 Sports,sans-serif}
+#closeScores{margin-left:auto;display:grid;place-items:center;width:44px;height:44px;color:var(--pale);font-size:23px}
+.scoresTabs{gap:5px;border:1px solid #425f88;border-radius:12px;padding:4px;background:#020c19}
+.scoresTabs button{flex:1;border-radius:8px;font-weight:700;min-height:44px;color:#c4d2ee}
+.scoresTabs [aria-pressed="true"]{color:var(--ink)!important;background:var(--lime)}
+#scoresStatus{padding:12px 2px;font-size:13px;color:var(--pale);font-variant-numeric:tabular-nums}
+#scoresStatus.warning{color:#ffda8b}
+#scoresList{min-height:0;flex:1;overflow:auto;scrollbar-width:thin;scrollbar-color:#415f88 transparent;overscroll-behavior:contain}
+#scoresList article{border:1px solid #486893;border-radius:13px;padding:14px 16px;background:#0a1a30;margin-bottom:12px}
+#scoresList .scoreEmpty{margin:12px 0 22px;font-size:16px;font-weight:700;text-align:center}
+#scoresList h3{margin:0 0 10px;font:italic 700 1.55em/1.2 Sports,sans-serif;color:var(--lime)}
+.scoreMeta,.scoreSide,.scoresFoot{justify-content:space-between}
+.scoreMeta{font-size:13px;font-weight:700;color:var(--pale);border-bottom:1px solid #314a70;padding-bottom:10px}
+.scoreMeta span,.scoreSide span,.scoreSide b{overflow-wrap:anywhere}
+.scoreMeta strong{border-radius:5px;background:#223c60;color:#deebff;padding:3px 8px;font-size:12px;white-space:nowrap}
+.scoreMeta .isLive{background:#461e2b;color:#ff99a3}
+.scoreMeta .isLive::before{content:"";display:inline-block;width:7px;height:7px;background:var(--red);border-radius:50%;margin-right:6px}
+.scoreSide{font-weight:700;margin-top:9px;font-size:1.1em}
+.scoreSide b{font:italic 700 1.4em/1.1 Sports,sans-serif;color:var(--lime);text-align:right;max-width:55%;flex-shrink:0}
+#scoresList .scoreInfo{margin-top:11px;font-size:13px;color:#b9cbe5;overflow-wrap:anywhere}
+.scoresFoot{border-top:1px solid #385275;font-size:13px;min-height:54px}
+.scoresFoot a{color:#c6d8ef;text-underline-offset:3px;display:flex;align-items:center;min-height:44px}
+#refreshScores{display:flex;min-height:44px;align-items:center;gap:7px;font-weight:700;color:var(--lime)}
+#refreshScores:disabled{opacity:.55}
+@media(max-width:760px){
+  #scoresPanel{width:100%;height:100dvh;border-radius:0;font-size:clamp(14px,4vw,17px);
+    padding:calc(8px + env(safe-area-inset-top)) 14px env(safe-area-inset-bottom)}
+  .scoresHead{font-size:24px;padding:0 0 8px}
+  #scoresList article{padding:12px}
+  .scoresTabs{gap:2px}
+  .scoresTabs button{font-size:14px}
+}
