@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en" data-mode="preview">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#030d1b">
+  <title>Krikbuzz Live · Match Centre</title>
+  <link rel="icon" href="assets/k.svg">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="assets/icon-192.png">
+  <link rel="preload" as="font" type="font/ttf" href="assets/display.ttf" crossorigin>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <button class="brand" aria-label="Krikbuzz Live match centre" data-open="home"></button>
+      <nav class="desktop" aria-label="Main">
+        <button class="current" data-open="home" aria-current="page">Match Centre</button>
+        <button data-open="scorecard">Scorecard</button>
+        <button data-open="predictions">Predictions</button>
+        <button data-open="ranks">Leaderboard</button>
+      </nav>
+      <button data-open="ask" class="ask"><i data-i="Sparkle"></i> Ask the match</button>
+      <button id="profile" class="profile" aria-label="Profile and match settings" data-open="profile">GR</button>
+    </header>
+    <main>
+      <section class="primary" aria-label="Match centre">
+        <div class="hero opening" id="hero">
+          <div class="photo"></div>
+          <button id="play" class="liveLabel" title="Play demo" aria-label="Play demo">
+            <span class="dot"></span><span id="liveText">LIVE DEMO</span><b>•</b> T20
+          </button>
+          <button id="score" class="score" data-open="scorecard" aria-label="Open scorecard">
+            <span class="team batting"><span class="flag india"></span>IND <strong id="runs">156/4</strong> <small id="overs">(17.2)</small></span>
+            <span class="team opponent"><span class="flag aus"></span>AUS <span class="oppScore">182/6</span> <small>(20)</small></span>
+            <span id="need">India need 27 from 16 balls</span>
+            <span class="stats"><span>CRR <b id="crr">9.00</b></span><span>RRR <b id="rrr">10.13</b></span><span class="desktop">Target <b>183</b></span></span>
+          </button>
+        </div>
+        <div role="status" id="connection" class="connection" hidden><i data-i="Wifi"></i><span></span></div>
+        <section class="panel prediction" id="prediction">
+          <div class="title"><i data-i="Goal"></i><h1 id="pickTitle">Predict over 19</h1><span class="mobile tag" id="nextTag">Next over</span></div>
+          <p class="prompt">How many runs will India score<span class="desktop"> in the next over</span>?</p>
+          <div class="pickControls">
+            <div class="choices" aria-label="Runs in next over" role="group">
+              <button data-bucket="0-5" aria-pressed="false">0–5</button>
+              <button data-bucket="6-10" aria-pressed="true">6–10</button>
+              <button data-bucket="11+" aria-pressed="false">11+</button>
+            </div>
+            <button id="pick" class="submit"><i data-i="LockKeyhole"></i><span>Submit prediction</span></button>
+          </div>
+          <p id="pickHint" class="mobile">One pick per fan. Locks when the over starts.</p>
+        </section>
+        <section class="panel feed">
+          <button class="title" data-open="scorecard" aria-label="Open full ball-by-ball scorecard"><h2>Ball by ball</h2><span><i data-i="Sparkle"></i>AI commentary</span></button>
+          <div id="feed" aria-live="polite" aria-atomic="false"><p class="muted">Loading deliveries…</p></div>
+        </section>
+      </section>
+      <aside class="desktop">
+        <section class="panel rankPanel">
+          <button class="title" data-open="ranks"><i data-i="Trophy"></i><h2>Live leaderboard</h2></button>
+          <div id="leaders"></div>
+        </section>
+        <section class="panel chatPanel">
+          <button class="title" data-open="chat"><i data-i="MessageSquareMore"></i><h2>Fan chat</h2><span class="dot"></span></button>
+          <div id="thread" class="thread"></div>
+          <form class="entry" id="chatForm"><input aria-label="Message the fans" placeholder="Message the fans" autocomplete="off" name="text" maxlength="300" required><button aria-label="Send message"><i data-i="Send"></i></button></form>
+        </section>
+      </aside>
+    </main>
+    <nav class="bottom mobile" aria-label="Match navigation">
+      <button class="current" data-open="home"><i data-i="SquarePlay"></i>Match</button>
+      <button data-open="predictions"><i data-i="Goal"></i>Predict</button>
+      <button data-open="ranks"><i data-i="Trophy"></i>Ranks</button>
+      <button data-open="chat"><i data-i="MessageSquareMore"></i>Fan chat</button>
+    </nav>
+  </div>
+  <dialog id="sheet" aria-labelledby="sheetTitle">
+    <div class="sheetBody">
+      <div class="mobile sheetBrand"><button data-open="home" class="brand" aria-label="Back to match centre"></button><button data-open="profile" class="profile" id="miniProfile">GR</button></div>
+      <button data-open="scorecard" class="strip"><span class="dot"></span><b id="miniScore"></b><span>•</span>Target 183</button>
+      <div class="title sheetTitle"><div id="sheetIcon"></div><h2 id="sheetTitle"></h2><button data-open="home" aria-label="Close"><i data-i="X"></i></button></div>
+      <div id="content"></div>
+      <div id="composer"></div>
+      <div id="notice" role="status" hidden></div>
+      <div class="mobile" id="mobileNav"></div>
+    </div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <noscript>Enable JavaScript to follow the demo match.</noscript>
+</body>
+</html>
