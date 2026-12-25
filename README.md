@@ -10,10 +10,17 @@ Start the FastAPI server and open **Live scores** in the desktop header or **Sco
 
 [Powered by SportScore](https://sportscore.com/). Keep this credit visible in the scores panel. No separate API key is required. Coverage and timing depend on the provider. Only matches marked live by the provider get a live badge.
 
+Tap a match in any tab or use Enter on a focused card. The back arrow and Escape return to your place in the list. The close button returns to the app. Upcoming matches show the start time in IST.
+
+For live matches and results, the app opens the summary immediately. It requests overs and player figures from `/api/cricket/scorecard` only for the selected fixture. The server checks the teams, start time, status and scores because the same SportScore link can cover more than one meeting. It shares the response for up to a minute while the score is unchanged. Missing player figures leave the summary available. RR is the run rate per six legal balls, calculated when the feed includes overs and a single innings score.
+
 - The server combines the cricket widget and UTC calendar days from yesterday through the next two days. Each request returns up to 50 matches. Overlapping fixtures are listed once.
 - The visible panel checks every minute. All viewers share one server cache per worker for 60 seconds. No polling runs when the panel is closed or the tab is hidden.
 - A partial response gets a warning. When both current feeds fail, the server can return a labelled snapshot for up to ten minutes. Without a recent snapshot it returns HTTP 503. The app never substitutes demo scores.
 - The browser can keep the last visible scores on screen during a disconnect. It checks again on reconnect. The real match feed requires an internet connection and is excluded from offline storage and the standalone preview.
+- During a delay, reopening the panel can show the last list and player figures for up to ten minutes. The page remembers up to 12 scorecards in memory. Reuse requires the same teams, start time, match status and both scores. Saved figures are labelled with the time they were received. Reloading the page clears them.
+- If only player figures fail, the direct button retries that match without replacing the full list.
+- If the scores request fails or the server returns a delayed snapshot, tap **Load directly from SportScore** while online. This lets your browser request a shorter match list and selected scorecards directly from SportScore without sending cookies or a referrer. Closing the panel or a failed direct refresh restores the normal server route.
 
 ---
 

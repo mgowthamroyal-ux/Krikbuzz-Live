@@ -529,32 +529,320 @@ if (server && $('#scoresPanel')) {
   });
   const labels = {live:'Live', upcoming:'Upcoming', finished:'Final'};
   let snapshot = null, active = 'live', message = '', timer, pending;
+  let selectedMatch = null, cardRequest;
+  const maxAge = 10 * 60 * 1000;
+  const lastCards = new Map();
+  // Ask before making a cross-origin request. This choice lasts for this panel only.
+  let useWidget = false;
+  const backup = document.createElement('button');
+  backup.type = 'button';
+  backup.id = 'directScores';
+  backup.hidden = true;
+  backup.textContent = 'Load directly from SportScore';
+  statusLine.after(backup);
+  backup.addEventListener('click', () => {
+    // If only the player figures failed, keep the full list and retry just this fixture.
+    if (selectedMatch && snapshot && !snapshot.stale && !message) {
+      backup.hidden = true;
+      updateMatch(false, true);
+      return;
+    }
+    useWidget = true;
+    refreshScores();
+  });
 
-  function matchCard(match, old) {
+  async function widget(path, signal) {
+    const response = await fetch('https://sportscore.com/api/widget/'+path+'&src=krikbuzz-live', {
+      signal, credentials:'omit', referrerPolicy:'no-referrer', redirect:'error'
+    });
+    if (!response.ok) throw new Error('Score feed unavailable');
+    const data = await response.json();
+    if (data?.sport !== 'cricket') throw new Error('Invalid sport');
+    return data;
+  }
+
+  function field(value, limit = 120) {
+    if (!['number','string'].includes(typeof value)) return '';
+    const text = String(value).trim().slice(0, limit);
+    return text === '-' || text === '—' ? '' : text;
+  }
+
+  function widgetRow(raw, now) {
+    const status = field(raw?.status).toLowerCase(), detail = field(raw?.status_text);
+    const time = field(raw?.time);
+    if (!/(?:Z|[+-]\d\d:\d\d)$/i.test(time)) return;
+    const start = Date.parse(time), home = field(raw?.home), away = field(raw?.away);
+    if (!Object.hasOwn(labels, status) || !home || !away || !Number.isFinite(start)) return;
+    const cancelled = /^(cancelled|canceled|abandoned|match abandoned|no result)$/i.test(detail);
+    if (status === 'upcoming' && (start <= now || cancelled || /^(postponed|abnormal)$/i.test(detail))) return;
+    const home_score = status === 'upcoming' ? '' : field(raw.home_score, 48);
+    const away_score = status === 'upcoming' ? '' : field(raw.away_score, 48);
+    if (status === 'finished' && (start > now || (!home_score && !away_score && !cancelled))) return;
+    const link = /^\/cricket\/match\/([a-z0-9][a-z0-9-]{0,179})\/?$/.exec(field(raw.url, 210));
+    return {status, detail, home, away, home_score, away_score, slug:link?.[1] || '',
+      time:new Date(start).toISOString(), competition:field(raw.competition) || 'Cricket'};
+  }
+
+  async function widgetScores(signal) {
+    const data = await widget('matches/?sport=cricket&limit=50', signal);
+    if (!Array.isArray(data.matches)) throw new Error('Invalid matches');
+    const now = Date.now(), seen = new Set();
+    const groups = {live:[], upcoming:[], finished:[], direct:true, partial:true, checked_at:new Date(now).toISOString()};
+    for (const raw of data.matches.slice(0,50)) {
+      const row = widgetRow(raw, now);
+      if (!row || seen.has(fixtureKey(row))) continue;
+      seen.add(fixtureKey(row));
+      groups[row.status].push(row);
+    }
+    groups.upcoming.sort((a,b) => Date.parse(a.time)-Date.parse(b.time));
+    groups.finished.sort((a,b) => Date.parse(b.time)-Date.parse(a.time));
+    return groups;
+  }
+
+  async function widgetCard(row, signal) {
+    const data = await widget('match/?sport=cricket&slug='+encodeURIComponent(row.slug), signal);
+    const raw = data.match, match = widgetRow(raw, Date.now());
+    if (!match || fixtureKey(match) !== fixtureKey(row) || match.status !== row.status) return null;
+    const overs = {};
+    for (const side of ['home','away']) {
+      const key = side+'_score', prev = row[key], next = match[key];
+      if (prev !== next && prev) {
+        if (row.status !== 'live' || ![prev,next].every(s => /^\d+\/\d+$/.test(s))) return null;
+        const newer = next.split('/').map(Number);
+        if (prev.split('/').some((v,i) => Number(v)>newer[i])) return null;
+      }
+      const value = field(raw.cricket?.[side]?.overs, 10);
+      if (/^\d{1,4}(?:\.[0-5])?$/.test(value)) overs[side] = value;
+    }
+    const rows = (items, n) => Array.isArray(items) ? items.slice(0,n).filter(x => x && typeof x==='object') : [];
+    const players = items => rows(items,16).filter(p => field(p.name)).map(p => {
+      const player = {name:field(p.name), dismissal:field(p.dismissal)};
+      for (const k of ['runs','balls','fours','sixes','sr','overs','maidens','wickets','econ']) player[k] = field(p[k],12);
+      return player;
+    });
+    const innings = rows(raw.scorecard?.innings,6).map(i => ({
+      number:field(i.inning,3), extras:field(i.extras,6), batting:players(i.batting), bowling:players(i.bowling)
+    })).filter(i => i.batting.length || i.bowling.length);
+    return {home_score:match.home_score, away_score:match.away_score, detail:match.detail, overs, innings};
+  }
+  const back = document.createElement('button');
+  back.id = 'backToScores';
+  back.setAttribute('aria-label', 'Back to cricket scores');
+  back.innerHTML = icon('ArrowLeft');
+  back.hidden = true;
+  $('.scoresHead', panel).prepend(back);
+
+  // A pair of teams can play multiple times. Track the exact fixture across list refreshes.
+  const fixtureKey = m => JSON.stringify([Date.parse(m.time), m.home, m.away]);
+  const sameScore = (a,b) => a.home_score === b.home_score && a.away_score === b.away_score;
+  function savedFigures(key, row) {
+    const saved = lastCards.get(key);
+    if (!saved) return null;
+    if (Date.now() - saved.at >= maxAge || saved.status !== row.status || !sameScore(saved.card, row)) {
+      lastCards.delete(key);
+      return null;
+    }
+    return saved;
+  }
+
+  function rememberFigures(key, status, card) {
+    if (!card?.innings.length) return;
+    lastCards.delete(key);
+    lastCards.set(key, {status, card, at:Date.now()});
+    if (lastCards.size > 12) lastCards.delete(lastCards.keys().next().value);
+  }
+
+  function findMatch(key) {
+    if (!snapshot) return;
+    for (const group of Object.keys(labels)) {
+      const match = snapshot[group].find(m => fixtureKey(m) === key);
+      if (match) return match;
+    }
+  }
+
+  function setDetailMode(open) {
+    back.hidden = !open;
+    $('.scoresTabs', panel).hidden = open;
+    panel.classList.toggle('showingMatch', open);
+    $('#scoresTitle').textContent = open ? 'Match details' : 'Cricket scores';
+    list.setAttribute('aria-label', open ? 'Match scorecard' : 'Cricket matches');
+  }
+
+  function leaveMatch() {
+    if (!selectedMatch) return;
+    const {key, scroll} = selectedMatch;
+    cancelCard();
+    selectedMatch = null;
+    setDetailMode(false);
+    showScores();
+    list.scrollTop = scroll;
+    const button = $$('[data-fixture]', list).find(el => el.dataset.fixture === key);
+    (button || $('[aria-pressed="true"]', panel)).focus({preventScroll:true});
+  }
+  back.addEventListener('click', leaveMatch);
+  panel.addEventListener('cancel', event => {
+    if (selectedMatch) {
+      event.preventDefault();
+      leaveMatch();
+    }
+  });
+  list.addEventListener('click', event => {
+    const button = event.target.closest('[data-fixture]');
+    if (!button || selectedMatch) return;
+    const key = button.dataset.fixture, row = findMatch(key);
+    if (!row) return;
+    selectedMatch = {key, row, scroll:list.scrollTop, card:null};
+    setDetailMode(true);
+    showScores();
+    list.scrollTop = 0;
+    back.focus({preventScroll:true});
+  });
+
+  function overStats(score, overs) {
+    if (!overs) return '';
+    const [full, part = 0] = overs.split('.').map(Number);
+    const balls = full*6 + part;
+    const runs = /^(\d+)\/\d+$/.exec(score);
+    const rate = balls && runs ? ' · RR '+(Number(runs[1])*6/balls).toFixed(2) : '';
+    return '<small>'+esc(overs)+' ov'+rate+'</small>';
+  }
+
+  function matchCard(match, old, expanded = false) {
     const badge = old && match.status === 'live' ? 'Last known' : labels[match.status];
     const hot = !old && match.status === 'live';
     const sides = ['home','away'].map(side => {
       const score = match.status === 'upcoming' ? '' : '<b>'+esc(match[side+'_score'] || '—')+'</b>';
-      return '<div class="scoreSide"><span>'+esc(match[side])+'</span>'+score+'</div>';
+      const overs = expanded && selectedMatch.card?.overs?.[side];
+      const stats = overStats(match[side+'_score'], overs);
+      return '<span class="scoreSide"><span>'+esc(match[side])+stats+'</span>'+score+'</span>';
     }).join('');
     const detail = match.detail && !/^(finished|live|not started|upcoming|final)$/i.test(match.detail)
-      ? ' · '+esc(match.detail) : '';
-    return '<article><div class="scoreMeta"><span>'+esc(match.competition)+'</span>'+
-      '<strong class="'+(hot?'isLive':'')+'">'+badge+'</strong></div>'+sides+
-      '<p class="scoreInfo">'+startTime.format(new Date(match.time))+' IST'+detail+'</p></article>';
+      ? ' · '+esc(match.detail.replace(/\((home|away)\)$/i, (_, side) => '· '+match[side.toLowerCase()])) : '';
+    const content = '<span class="scoreMeta"><span>'+esc(match.competition)+'</span>'+
+      '<strong class="'+(hot?'isLive':'')+'">'+badge+'</strong>'+(expanded?'':icon('ChevronRight'))+
+      '</span>'+sides+'<span class="scoreInfo">'+startTime.format(new Date(match.time))+' IST'+detail+'</span>';
+    if (expanded) return '<article class="matchSummary">'+content+'</article>';
+    return '<button type="button" class="openFixture" data-fixture="'+esc(fixtureKey(match))+'">'+content+'</button>';
+  }
+
+  function figures(title, players, columns) {
+    if (!players.length) return '';
+    const head = Object.keys(columns).map(label => '<th scope="col">'+label+'</th>').join('');
+    const body = players.map(player => {
+      const note = player.dismissal
+        ? '<tr class="dismissal"><td colspan="6">'+esc(player.dismissal)+'</td></tr>' : '';
+      const stats = Object.values(columns).map(field => '<td>'+esc(player[field] || '—')+'</td>').join('');
+      return '<tr'+(note?' class="withNote"':'')+'><th scope="row">'+esc(player.name)+'</th>'+stats+'</tr>'+note;
+    }).join('');
+    return '<table class="playerFigures"><thead><tr><th scope="col">'+title+'</th>'+head+
+      '</tr></thead><tbody>'+body+'</tbody></table>';
+  }
+
+  function renderMatch(old, note = '') {
+    const {row, card} = selectedMatch;
+    const position = list.scrollTop;
+    let detail = '';
+    if (row.status === 'upcoming') {
+      const date = new Date(row.time).toLocaleDateString('en-IN', {
+        weekday:'long', year:'numeric', month:'long', day:'numeric', timeZone:'Asia/Kolkata'
+      });
+      detail = '<h3>Scheduled start</h3><p class="cardNote">'+esc(date)+' · '+
+        new Date(row.time).toLocaleTimeString('en-IN', {hour:'numeric', minute:'2-digit', timeZone:'Asia/Kolkata'})+' IST</p>';
+    } else if (card?.innings.length) {
+      detail = card.innings.map((inning, i) => {
+        const extras = inning.extras ? '<p class="cardExtras">Extras <b>'+esc(inning.extras)+'</b></p>' : '';
+        return '<section class="realInnings"><h3>Innings '+esc(inning.number || i+1)+'</h3>'+
+          figures('Batting', inning.batting, {R:'runs', B:'balls', '4s':'fours', '6s':'sixes', SR:'sr'})+extras+
+          figures('Bowling', inning.bowling, {O:'overs', M:'maidens', R:'runs', W:'wickets', Econ:'econ'})+'</section>';
+      }).join('');
+    } else if (!note) {
+      note = 'Player figures are unavailable for this match.';
+    }
+    list.innerHTML = matchCard(row, old, true)+(note?'<p class="cardNote" role="status">'+esc(note)+'</p>':'')+detail;
+    list.scrollTop = position;
+  }
+
+  function cancelCard() {
+    cardRequest?.abort();
+    cardRequest = null;
+  }
+
+  async function updateMatch(old, direct = false) {
+    cancelCard();
+    const selection = selectedMatch, row = findMatch(selection.key);
+    const saved = savedFigures(selection.key, row || selection.row);
+    const previous = saved ? 'Last known player figures · '+clock.format(new Date(saved.at))+' IST.' : '';
+    const updating = selection.card && row && row.status === selection.row.status;
+    selection.card = saved?.card || null;
+    if (!row) return renderMatch(true, 'Match missing from the latest list. '+previous);
+    selection.row = row;
+    if (row.status === 'upcoming') return renderMatch(old);
+    if (old || !row.slug) {
+      return renderMatch(old, previous || (old ? 'Player figures are delayed.' : ''));
+    }
+    function unavailable(note) {
+      if (!snapshot.direct && !pending && navigator.onLine) backup.hidden = false;
+      renderMatch(false, previous || note);
+    }
+    // Keep the previous table in place during refresh so readers keep their scroll position.
+    if (!updating) renderMatch(false, previous || 'Loading scorecard…');
+    const request = cardRequest = new AbortController();
+    const timeout = setTimeout(() => request.abort(), 12000);
+    try {
+      let data;
+      if (direct || snapshot.direct) {
+        data = {card:await widgetCard(row, request.signal)};
+      } else {
+        const query = new URLSearchParams({slug:row.slug, start:row.time});
+        const result = await fetch('/api/cricket/scorecard?'+query, {cache:'no-store', signal:request.signal});
+        if (!result.ok) throw new Error('Scorecard unavailable');
+        data = await result.json();
+      }
+      if (cardRequest !== request || selectedMatch !== selection) return;
+      if (!data.card || (saved && !data.card.innings.length && sameScore(data.card, row))) {
+        return unavailable('Player figures are unavailable for this match.');
+      }
+      selection.card = data.card;
+      // Keep the list and this scorecard on the same score when the detail feed leads.
+      const {home_score, away_score, detail} = data.card;
+      Object.assign(row, {home_score, away_score, detail:detail || row.detail});
+      rememberFigures(selection.key, row.status, data.card);
+      if (!data.card.innings.length) return unavailable('Player figures are unavailable for this match.');
+      renderMatch(false);
+    } catch {
+      if (cardRequest === request && selectedMatch === selection) {
+        unavailable('Could not refresh player figures. Tap Refresh to retry.');
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (cardRequest === request) cardRequest = null;
+    }
   }
 
   function showScores() {
     const old = Boolean(message || snapshot?.stale);
+    if (old && snapshot && Date.now()-Date.parse(snapshot.checked_at) >= maxAge) {
+      snapshot = null;
+      selectedMatch = null;
+      cancelCard();
+      setDetailMode(false);
+      message ||= 'Saved scores expired. Tap Refresh to retry.';
+    }
     const checked = snapshot ? clock.format(new Date(snapshot.checked_at))+' IST' : '';
     statusLine.classList.toggle('warning', old || Boolean(snapshot?.partial));
+    backup.hidden = useWidget || Boolean(pending) || !old || !navigator.onLine;
     if (!snapshot) {
       statusLine.textContent = message || 'Checking for matches…';
       list.replaceChildren();
       return;
     }
-    const note = message || (old ? 'Scores delayed.' : snapshot.partial ? 'Some matches unavailable.' : '');
+    const note = message || (old ? 'Scores delayed.' : snapshot.direct ? 'SportScore · Limited list.' :
+      snapshot.partial ? 'Some matches unavailable.' : '');
     statusLine.textContent = (note ? note+' ' : '')+(old?'Last update ':'Checked ')+checked;
+    if (selectedMatch) {
+      updateMatch(old);
+      return;
+    }
     let rows = snapshot[active];
     let intro = '';
     if (!rows.length) {
@@ -568,11 +856,16 @@ if (server && $('#scoresPanel')) {
         if (rows.length) intro += '<h3>'+(future?'Next up':'Latest results')+'</h3>';
       }
     }
+    const focusKey = document.activeElement?.dataset.fixture;
     list.innerHTML = intro+rows.map(row => matchCard(row, old)).join('');
+    if (focusKey) {
+      $$('[data-fixture]', list).find(el => el.dataset.fixture === focusKey)?.focus({preventScroll:true});
+    }
   }
 
   function pauseScores() {
     clearTimeout(timer);
+    cancelCard();
     pending?.abort();
     pending = null;
   }
@@ -587,25 +880,40 @@ if (server && $('#scoresPanel')) {
       return;
     }
     refreshButton.disabled = true;
+    backup.hidden = true;
     const request = pending = new AbortController();
-    const timeout = setTimeout(() => request.abort(), 13000);
+    const timeout = setTimeout(() => request.abort(), 17000);
     statusLine.textContent = snapshot ? 'Checking for updates…' : 'Checking for matches…';
     try {
-      const response = await fetch('/api/cricket/scores', {cache:'no-store', signal:request.signal});
-      if (!response.ok) throw new Error('Scores unavailable');
-      const data = await response.json();
+      let data;
+      if (useWidget) {
+        data = await widgetScores(request.signal);
+      } else {
+        const response = await fetch('/api/cricket/scores', {cache:'no-store', signal:request.signal});
+        if (!response.ok) throw new Error('Scores unavailable');
+        data = await response.json();
+      }
       if (pending !== request) return;
-      snapshot = data;
+      // A delayed server snapshot can predate a successful direct refresh.
+      if (data.stale && snapshot && Date.parse(data.checked_at) < Date.parse(snapshot.checked_at)) {
+        snapshot.stale = true;
+      } else {
+        snapshot = data;
+      }
       message = '';
     } catch {
       if (pending !== request) return;
-      message = 'Scores unavailable. Retrying in a minute.';
+      if (useWidget) {
+        useWidget = false;
+        message = 'SportScore unavailable. Tap Refresh to retry through the server.';
+      } else {
+        message = 'Scores unavailable. Retrying in a minute.';
+      }
     } finally {
       clearTimeout(timeout);
       if (pending === request) {
         pending = null;
         refreshButton.disabled = false;
-        if (message && snapshot && Date.now()-Date.parse(snapshot.checked_at) > 600000) snapshot = null;
         showScores();
         timer = setTimeout(refreshScores, 60000);
       }
@@ -630,7 +938,12 @@ if (server && $('#scoresPanel')) {
   $('#closeScores').addEventListener('click', () => panel.close());
   panel.addEventListener('close', () => {
     pauseScores();
-    snapshot = null;
+    useWidget = false;
+    backup.hidden = true;
+    selectedMatch = null;
+    setDetailMode(false);
+    // Keep a short-lived fallback in this page but require a new click for direct requests.
+    if (snapshot) snapshot.stale = true;
     message = '';
     list.replaceChildren();
   });

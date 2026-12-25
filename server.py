@@ -18,7 +18,7 @@ load_dotenv(ROOT/".env")
 import match_ai
 
 DIST=ROOT/"dist"
-FIXTURE=json.loads((DIST/"match.json").read_text())
+FIXTURE=json.loads((DIST/"match.json").read_text(encoding="utf-8"))
 DB_PATH=os.getenv("DB_PATH",str(ROOT/"krikbuzz.sqlite3"))
 BUCKETS=("0-5","6-10","11+")
 INTERVAL=2.8
@@ -212,7 +212,7 @@ app.mount("/assets",StaticFiles(directory=DIST/"assets"),name="assets")
 
 @app.get("/",response_class=HTMLResponse)
 async def home():
-    return (DIST/"index.html").read_text().replace('data-mode="preview"','data-mode="server"')
+    return (DIST/"index.html").read_text(encoding="utf-8").replace('data-mode="preview"','data-mode="server"')
 
 @app.get("/style.css")
 async def css():
@@ -242,6 +242,12 @@ async def cricket_scores():
     if snapshot is None:
         raise HTTPException(503, "Cricket scores are temporarily unavailable.", headers=headers)
     return JSONResponse(snapshot, headers=headers)
+
+@app.get("/api/cricket/scorecard")
+async def cricket_scorecard(slug: str = Query(min_length=1, max_length=180),
+                            start: str = Query(min_length=1, max_length=48)):
+    card = await cricket_feed.scorecard(slug, start)
+    return JSONResponse({"card": card}, headers={"Cache-Control": "no-store"})
 
 class Login(BaseModel):
     email:str=Field(max_length=254)

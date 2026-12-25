@@ -1,6 +1,7 @@
 """Offline tests for the optional real match feed."""
 import asyncio
 from datetime import date, datetime, timezone
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -19,6 +20,90 @@ def row(status="live", hour=10, **extra):
 
 
 class TestCricketScores(unittest.IsolatedAsyncioTestCase):
+    async def test_home_uses_utf8_on_windows(self):
+        import server
+        read_text = Path.read_text
+
+        def windows_read(path, encoding=None, **kwargs):
+            return read_text(path, encoding=encoding or "cp1252", **kwargs)
+
+        with patch.object(Path, "read_text", windows_read):
+            html = await server.home()
+        for label in ("<b>•</b> T20", ">0–5</button>", ">6–10</button>"):
+            self.assertIn(label, html)
+
+    async def test_widget_retries_transient_failure_only_once(self):
+        for status, headers, calls in ((503, {}, 2), (429, {}, 1), (503, {"Retry-After": "60"}, 1)):
+            seen = []
+
+            def upstream(request):
+                seen.append(request)
+                if len(seen) == 1:
+                    return httpx.Response(status, headers=headers)
+                return httpx.Response(200, json={"sport": "cricket", "matches": [row()]})
+
+            async with httpx.AsyncClient(base_url=feed.BASE, transport=httpx.MockTransport(upstream)) as client:
+                with self.assertLogs(feed.log, level="WARNING"):
+                    result = await feed._page(client, None, retry=True)
+                self.assertEqual(result, [row()] if calls == 2 else None)
+                self.assertEqual(len(seen), calls)
+
+    def test_fixture_link_is_a_local_cricket_slug_only(self):
+        self.assertEqual(feed._match(row(url="/cricket/match/blue-star-vs-walton/"), NOW)["slug"],
+                         "blue-star-vs-walton")
+        for url in (None, "https://example.org/", "/football/match/x/", "/cricket/match/../"):
+            self.assertEqual(feed._match(row(url=url), NOW)["slug"], "")
+
+    def test_card_preserves_zeroes_and_newer_live_score(self):
+        match = row(home_score="72/3", cricket={"home": {"overs": "9.5"}},
+                    scorecard={"innings": [{"inning": 1, "extras": 0,
+                        "batting": [{"name": "A", "runs": 0, "dismissal": "not out"}, None],
+                        "bowling": [{"name": "B", "wickets": 2, "maidens": 0}]}]})
+        answer = feed._scorecard({"sport": "cricket", "match": match},
+                                 feed._match(row(home_score="70/2"), NOW))
+        self.assertEqual(answer["home_score"], "72/3")
+        self.assertEqual(answer["overs"], {"home": "9.5"})
+        innings = answer["innings"][0]
+        self.assertEqual(innings["extras"], "0")
+        self.assertEqual(innings["batting"][0]["runs"], "0")
+        self.assertEqual(innings["bowling"][0]["wickets"], "2")
+
+    def test_card_rejects_rematches_regressions_and_malformed_data(self):
+        expected = feed._match(row(), NOW)
+        for match in (None, row(hour=8), row(home="Other"), row(away="Other"),
+                      row(home_score="129/3"), row(home_score=""), row(status="finished")):
+            self.assertIsNone(feed._scorecard({"sport":"cricket", "match":match}, expected))
+        for data in (None, {}, {"sport":"football", "match":row()}):
+            self.assertIsNone(feed._scorecard(data, expected))
+        empty = feed._scorecard({"sport":"cricket", "match": row(scorecard={"innings":[None, {}]},
+                                cricket={"home":{"overs":"9.8"}})}, expected)
+        self.assertEqual(empty["innings"], [])
+        self.assertEqual(empty["overs"], {})
+
+    async def test_card_route_only_fetches_selected_listed_match_once(self):
+        import server
+        cache = feed.ScoreFeed()
+        fixtures = [row(url="/cricket/match/india-vs-sri-lanka/"),
+                    row("upcoming", time="2099-01-01T14:00:00Z", url="/cricket/match/other/")]
+        card = {"overs": {"home":"10"}, "innings":[]}
+        with patch.object(server, "cricket_feed", cache), patch.object(feed, "_fetch", return_value=[fixtures]), \
+             patch.object(feed, "_fetch_card", return_value=card) as fetch:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                         base_url="http://test") as client:
+                groups = (await client.get("/api/cricket/scores")).json()
+                fetch.assert_not_called()
+                match = groups["live"][0]
+                path = "/api/cricket/scorecard"
+                params = {"slug":match["slug"], "start":match["time"]}
+                for invalid in (dict(params, slug="other"), dict(params, start="unknown"),
+                                {"slug":"other", "start":groups["upcoming"][0]["time"]}):
+                    self.assertIsNone((await client.get(path, params=invalid)).json()["card"])
+                fetch.assert_not_called()
+                results = await asyncio.gather(*(client.get(path, params=params) for _ in range(10)))
+                self.assertTrue(all(r.json()["card"] == card for r in results))
+                self.assertEqual(results[0].headers["cache-control"], "no-store")
+                fetch.assert_awaited_once_with(match)
+
     def test_live_is_explicit_and_score_format_is_preserved(self):
         groups = feed._group([[row(), row("upcoming", 7), row("unknown", 8),
                                row("upcoming", 14, status_text="Abnormal"),
