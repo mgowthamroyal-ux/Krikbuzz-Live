@@ -1,6 +1,30 @@
 # Krikbuzz Live
 
-A real-time T20 cricket match centre built for the **AccioJob India AI Open**. One FastAPI worker runs a continuous India vs. Australia chase, broadcasts every delivery over WebSockets with ordered missed-ball recovery, powers fan predictions and moderated live chat, generates grounded ball-by-ball commentary using Google Gemini, and supports offline scorecard viewing as an installable Progressive Web App (PWA).
+[Open Krikbuzz Live](https://krikbuzz-live-yubq.onrender.com/) · [Architecture and data model](ARCHITECTURE.md) · [Setup](#installation-instructions) · [API reference](#api-endpoints) · [AI usage log](#ai-usage-log)
+
+Krikbuzz Live is a cricket match centre built for the **AccioJob India AI Open**. The main screen runs a shared simulation of India chasing 183 against Australia. Fans can predict the next over, chat and ask questions about the chase. The separate **Live scores** panel shows real fixtures and player figures from SportScore.
+
+## Test logins
+
+| Role | How to try it | What to check |
+| --- | --- | --- |
+| Guest | Open the live link in a private window. No sign-in is needed. | Watch the demo advance, open **Scorecard**, then ask “How many runs does India need?” in **Ask the match**. |
+| Fan | Open the profile circle, select **Create fan account**, enter a name, a unique test email and a disposable password of 8–128 characters. Select **Create account**. | Submit a prediction before the next over starts. Send a message and check it in another window. Sign out and sign in again with the same email and password. |
+| Admin (local) | Create a second local fan account, then follow the role setup below. | Sign back in, open the profile and choose **Simulate one delivery**. Only admins can advance the clock manually. |
+
+There are no pre-created accounts or shared passwords. Public registration always creates a fan. The hosted demo can take time to wake up and a reset of its temporary filesystem can remove test accounts.
+
+## Feature status
+
+| Area | Status and limits |
+| --- | --- |
+| Accounts and roles | Implemented. The server checks fan and admin permissions. |
+| Match and WebSocket replay | Implemented for the demo chase. A new delivery arrives every 2.8 seconds while the server runs. Reconnecting viewers can catch up from their last sequence. |
+| Predictions and leaderboard | Implemented for the demo. One pick per fan per over. During over 20, wait for the next chase to make a pick. |
+| Fan chat | Implemented with rate limits and local filtering. Optional AI moderation rejects messages if the configured provider cannot return a decision. |
+| Commentary and questions | Implemented. With an AI provider configured, Gemini can generate commentary and classify questions. The server calculates match statistics. Local fallbacks work without a key. |
+| Real scores | Implemented as a read-only view. Tap a live or completed match for details. Some fixtures lack player figures, and the provider can delay or limit requests. |
+| Mobile, voice and offline access | Responsive UI and offline demo snapshot implemented. Voice input and installation depend on browser support. The last saved demo scorecard remains readable offline after a successful online visit. |
 
 ---
 
@@ -24,14 +48,14 @@ For live matches and results, the app opens the summary immediately. It requests
 
 ---
 
-## Features
+## Feature details
 
 - **Authentication & roles** — Fan signup, login, logout, bearer-token sessions stored as SHA-256 hashes, `scrypt` password hashing with per-user salts, and server-side `fan` / `admin` permissions. Public signup always assigns the `fan` role.
 - **Live match feed & data model** — Continuous demo T20 chase (`124` deliveries: `120` legal balls, `3` wides, `1` no-ball, `4` wickets, `183` total runs) advancing every `2.8` seconds with monotonic sequence numbers across repeating cycles. Computes runs, wickets, overs, CRR, and RRR accurately on the server.
 - **Real-time WebSocket broadcasting & recovery** — Streams live deliveries, commentary updates, chat messages, and leaderboard standings over `/ws`. Reconnecting clients send `?since=<seq>`; the server replays missed balls in order up to a captured watermark before flushing live queued events.
 - **Predictions & live leaderboard** — One prediction per fan per over (`0–5`, `6–10`, or `11+`), enforced by the database primary key and locked the moment the over starts. Awards `+10` points for an exact match, `+3` for an adjacent range, and `0` otherwise.
 - **Moderated fan chat** — Real-time chat capped at `5` attempts per `10` seconds per fan, combining a local word-list check with optional Gemini moderation (fails closed with HTTP `422` when a configured moderation request fails).
-- **Grounded Gemini AI features** — Asynchronous, non-blocking Gemini commentary generation validated against actual delivery facts (never inventing players, shot directions, fielding positions, or stats), cached in SQLite under `generated_v1` with exponential backoff and accurate fixture fallback. *Ask the Match* answers questions strictly from stored deliveries and refuses unsupported queries.
+- **Grounded Gemini AI features** — Asynchronous, non-blocking Gemini commentary generation validated against actual delivery facts (checks for unsupported names, shots and statistics), cached in SQLite under `generated_v1` with exponential backoff and accurate fixture fallback. *Ask the Match* answers questions strictly from stored deliveries and refuses unsupported queries.
 - **Responsive UI & accessibility** — Mobile (`320px`–`430px`), tablet (`768px`), and desktop layouts with `>=40–44px` mobile tap targets, `16px` form inputs, visible keyboard focus styles, `aria-current="page"` navigation sync, and clean loading/empty/error states.
 - **Bonus: Voice *Ask the Match* & Offline Scorecard PWA** — Browser speech input (`SpeechRecognition` / `webkitSpeechRecognition`), installable manifest & PNG icons, service worker shell caching (excluding `/api/*`, `/ws`, and `Authorization` requests), IndexedDB persistence for actual match deliveries, `OFFLINE` badge with last-updated timestamp, disabled interactive controls offline, and automatic single-socket reconnect.
 
@@ -54,36 +78,20 @@ For live matches and results, the app opens the summary immediately. It requests
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    Browser["Web / PWA Client (HTML, CSS, JS)"]
-    SW["Service Worker (app shell cache only)"]
-    IDB["IndexedDB (saved scorecard + seq)"]
-    API["FastAPI Server (server.py, 1 worker)"]
-    API -->|"Read-only scores"| Scores["cricket_scores.py · SportScore"]
-    Clock["Match Simulator (every 2.8s)"]
-    WS["WebSocket Hub (/ws?since=seq)"]
-    DB["SQLite WAL (users, sessions, balls, predictions, chat, commentary_cache)"]
-    AI["match_ai.py (validation + backoff)"]
-    Gemini["Google Gemini API (OpenAI-compatible)"]
-
-    Browser <-->|"App shell (offline-safe)"| SW
-    Browser <-->|"Actual deliveries"| IDB
-    Browser -->|"REST /api/* (auth, picks, chat, ask)"| API
-    Browser <-->|"WS /ws (replay + live)"| WS
-    Clock -->|"persist + settle"| DB
-    Clock -->|"immediate ball event"| WS
-    Clock -.->|"async background task"| AI
-    API <--> DB
-    API --> WS
-    API --> AI
-    AI <-->|"validated cache"| DB
-    AI -.->|"HTTPS POST (non-blocking)"| Gemini
-```
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the component diagram, data model, prediction settlement, WebSocket replay example and design trade-offs.
 
 ---
 
 ## Installation Instructions
+
+The test suite runs on Python 3.12. If you already have a local copy, open its root folder and skip the clone step.
+
+```bash
+git clone https://github.com/mgowthamroyal-ux/Krikbuzz-Live.git
+cd Krikbuzz-Live
+```
+
+The server creates its SQLite tables on first start. To enable AI, copy [.env.example](.env.example) to `.env` before starting the server and set the three AI variables listed below. You can skip this step to try the local fallback.
 
 ### Windows (PowerShell)
 
@@ -93,8 +101,6 @@ py -m venv .venv
 .\.venv\Scripts\python.exe server.py
 ```
 
-*(Note: README previously recommended Python 3.11 or 3.12; development and verification also ran on Python 3.14.10.)*
-
 ### macOS / Linux
 
 ```bash
@@ -103,19 +109,27 @@ python3 -m venv .venv
 .venv/bin/python server.py
 ```
 
-Open `http://127.0.0.1:8000`. Sign up through the profile icon to predict or chat. To promote an existing local account to admin (or back to fan):
+Open [the local app](http://127.0.0.1:8000) and use the [test login instructions](#test-logins).
 
-```bash
-python admin.py your-email@example.com admin
+### Local admin role
+
+Use the same project directory and database as the running local server. Replace `your-email@example.com` with the email of the local account you created. Run the command for your platform in a second terminal.
+
+**Windows PowerShell**
+
+```powershell
+.\.venv\Scripts\python.exe admin.py your-email@example.com admin
 ```
 
-Sign out and back in after changing a role.
-
-To rebuild the standalone offline design preview (`Open-Krikbuzz.html`, excluded from Git):
+**macOS or Linux**
 
 ```bash
-python make_preview.py
+.venv/bin/python admin.py your-email@example.com admin
 ```
+
+Sign out and back in to refresh the profile. To restore fan access, repeat the command with `fan` as the last argument.
+
+To rebuild the optional standalone design preview, run `python make_preview.py` with the virtual environment activated. It creates `Open-Krikbuzz.html`, which is excluded from Git. Use the running server to test sign-in, shared play and real scores.
 
 ---
 
@@ -144,6 +158,7 @@ When `AI_URL`, `AI_MODEL`, or `AI_KEY` is missing, `match_ai.ENABLED` stays `Fal
 | `POST` | `/api/auth/login` | Authenticate user, return bearer token and user |
 | `POST` | `/api/auth/logout` | Revoke the current bearer session |
 | `GET` | `/api/cricket/scores` | Real matches grouped into `live`, `upcoming`, and `finished` with `checked_at`, `partial`, and `stale` |
+| `GET` | `/api/cricket/scorecard?slug=...&start=...` | Match a listed fixture and return its scorecard when available |
 | `GET` | `/api/matches` | Match summary with latest delivery snapshot |
 | `GET` | `/api/matches/demo/balls?since=0` | Ordered delivery history after sequence `since` |
 | `POST` | `/api/matches/demo/simulate` | Admin-only extra delivery |
@@ -170,6 +185,17 @@ Interactive HTTP request/response schemas are available at `/docs` on the runnin
 
 ---
 
+## AI usage log
+
+The entries below summarize development requests and the checks used to evaluate the output. The in-app model has a separate role, described below.
+
+| Tool | Development task | How the output was checked |
+| --- | --- | --- |
+| ChatGPT / Codex | Helped design the match centre and generate frontend and backend code, including the simulation, WebSocket replay, fan interactions and offline scorecard. | Compared the UI with the intended desktop and mobile layouts. Automated tests exercise delivery order, extra balls, duplicate picks, scoring and role checks. |
+| Antigravity and its coding assistant | Helped apply local changes, run the server and tests, and troubleshoot commentary, text encoding and score updates. | Checked terminal results and browser output, including the Windows text rendering and match detail views. |
+| ChatGPT / Codex | Generated patches and tests for the SportScore feed, result filtering, selectable scorecards and recovery during provider outages. | Checked fixtures against start times and scores. Tested missing figures, duplicate fixtures, delayed responses and retention of the last matching card. |
+| ChatGPT / Codex | Drafted the architecture notes, setup template and reviewer steps. | Compared the documented routes, environment variables and database fields with the source. |
+
 ## Gemini AI Integration
 
 - **Non-blocking generation:** `advance()` persists and broadcasts each ball immediately before spawning `enrich(b)` in the background. Live scoreboard updates never wait on Gemini.
@@ -183,7 +209,7 @@ Interactive HTTP request/response schemas are available at `/docs` on the runnin
 ## Offline PWA & Voice Features
 
 - **Installable PWA:** Includes `dist/manifest.webmanifest` (`display: "standalone"`), `dist/assets/icon-192.png`, `dist/assets/icon-512.png`, `dist/assets/k.svg`, and `apple-touch-icon`.
-- **App-shell caching only:** `dist/sw.js` precaches the static UI, fonts, icons, and images (`krikbuzz-shell-v2`). It never intercepts or caches `/api/*`, `/ws`, non-`GET`, cross-origin, or `Authorization` requests.
+- **App-shell caching only:** `dist/sw.js` precaches the static UI, fonts, icons, and images (`krikbuzz-shell-v5`). It never intercepts or caches `/api/*`, `/ws`, non-`GET`, cross-origin, or `Authorization` requests.
 - **Offline scorecard:** `dist/app.js` saves actual received deliveries (never credentials, tokens, or private user data) to IndexedDB (`krikbuzz-offline`). Reopening offline displays the saved scorecard, an **`OFFLINE`** badge, and the exact last-updated timestamp while disabling predictions, chat, *Ask the Match*, sign-in submit, and admin simulation.
 - **Auto-reconnect:** When connectivity returns, the client cancels backoff timers, reconnects a single WebSocket with `since=<saved_seq>`, restores missed deliveries in order without duplicates, and re-enables online features.
 - **Voice Ask the Match:** When the browser supports `SpeechRecognition` or `webkitSpeechRecognition`, a microphone button populates the *Ask the Match* input using `en-IN` recognition (guarded while offline).
@@ -194,13 +220,13 @@ Interactive HTTP request/response schemas are available at `/docs` on the runnin
 
 ### Automated unit & contract tests (isolated SQLite, `AI_KEY=""`, mocked AI)
 
-Run locally with:
+Run from the project root in PowerShell.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-- The real scores update passed 21 tests on Python 3.12 in a local rerun. Seven tests in `test_cricket_scores.py` cover feed responses, duplicate matches, caching, connection failures and recovery. These tests use mocked provider responses.
+- A local run on Python 3.12 passed 29 tests. The 14 tests in `test_krikbuzz.py` exercise the demo, access controls, AI behavior and PWA. The 15 tests in `test_cricket_scores.py` cover the feed, scorecards, failure recovery and Windows UTF-8 handling. Mocked responses allow these tests to run without live provider credentials.
 - **Known test-environment flake:** `starlette 1.11.2` + `Python 3.14` intermittently raises `concurrent.futures._base.CancelledError` inside `TestClient.websocket_connect.__exit__` during teardown on `test_live_and_ordered_replay` / `test_chat_and_questions` (after their assertions execute). Both tests passed individually in prior runs, and live Uvicorn WebSocket connections are unaffected.
 - **Syntax checks:** `node --check dist/app.js` (`0`), `node --check dist/sw.js` (`0`), `py_compile` on the Python modules (`0`).
 
@@ -238,7 +264,7 @@ Visual pixel rendering across `320px`, `360px`, `390px`, `430px`, `768px`, and d
 
 ## Deployment Instructions
 
-Use a Python host that supports WebSockets and a persistent disk:
+Use a Python host that supports WebSockets. For accounts, points and history to survive an instance replacement, put the SQLite database on a persistent disk.
 
 - **Build command:** `python -m pip install -r requirements.txt`
 - **Start command (also in `Procfile`):** `python -m uvicorn server:app --host 0.0.0.0 --port $PORT --workers 1`

@@ -1,0 +1,67 @@
+# Krikbuzz Live architecture
+
+The match centre replays an India vs Australia T20 chase for all connected fans. Each fan sees the same deliveries and can predict the next over. The separate **Live scores** panel reads real fixtures from SportScore. Opening a real match leaves the demo clock, predictions and chat unchanged.
+
+## Component diagram
+
+```mermaid
+flowchart TD
+    UI["Browser · dist/app.js"]
+    Local["Service worker and IndexedDB"]
+    API["FastAPI · server.py"]
+    Feed["cricket_scores.py"]
+    Provider["SportScore"]
+    Clock["Demo clock · dist/match.json"]
+    DB[("SQLite")]
+    Hub["WebSocket queues"]
+    AI["match_ai.py"]
+    Model["Gemini"]
+    UI <-->|"App shell and saved chase"| Local
+    UI <-->|"HTTP requests and responses"| API
+    API <-->|"Scores and selected match"| Feed
+    Feed <-->|"Fixtures and player figures"| Provider
+    UI -.->|"Optional direct retry"| Provider
+    Clock -->|"Delivery every 2.8 seconds"| API
+    API <-->|"Transactions and history"| DB
+    API -->|"Committed events"| Hub
+    Hub -->|"Replay and live updates"| UI
+    API <-->|"Commentary, questions, moderation"| AI
+    AI <-->|"Optional HTTPS request"| Model
+```
+
+## What happens during an over
+
+1. On startup, the server restores the latest stored delivery. A new database starts with the first 104 legal balls and their extras, so the chase opens at 17.2 overs. The clock advances through the remaining fixture, then begins a new cycle. An admin can also advance one delivery.
+2. A fan chooses a run range for the next over. The server checks the role, innings and over. The database rejects a second pick by that fan for the same over in the same cycle.
+3. The server writes each delivery with a new sequence number. On the sixth legal ball it totals the over, including extras, and settles predictions in the same transaction. A correct range earns 10 points, an adjacent range earns 3 and any other pick earns 0.
+4. After commit, the server broadcasts the delivery and, at over end, updated standings. If AI is configured, a background task checks the commentary cache or requests a sentence. A validated update carries the original sequence number, so a slow reply can update the correct ball.
+
+## Reconnecting after a missed ball
+
+The browser sends its last received sequence in `/ws?matchId=demo&since=42&ui=1`. The server registers a queue and records the latest sequence without yielding control. If the latest sequence is 45, it first sends balls 43 through 45 in order. It then sends `ready` and drains events queued during replay, including ball 46 if it has arrived. The browser ignores duplicates, reconnects on a gap and reloads predictions, chat and standings after `ready`.
+
+## Data model
+
+SQLite uses write-ahead logging and foreign keys. The schema is created in `server.database()`. A cycle identifies one run through the demo fixture. Sequence numbers increase across cycles within the same database.
+
+| Table | Key | Stored data and relationships |
+| --- | --- | --- |
+| `users` | `id` | Unique email, display name, salt, password hash, role and cumulative points. |
+| `sessions` | `hash` | A bearer token hash, expiry and `uid` referencing `users.id`. A user can have multiple sessions. |
+| `balls` | `seq` | Fixture position, cycle and delivery JSON. An index on `(cycle, seq)` supports ordered history. |
+| `predictions` | `(uid, cycle, innings, over)` | `uid` references the fan. The chosen bucket is saved first. Runs and awarded points are filled in at settlement. |
+| `chat` | `id` | `uid` references the author. Each row stores the message and creation time. The UI loads the latest 100 messages. |
+| `commentary_cache` | `cache_key` | The key combines generation mode, model and delivery facts. A validated sentence can be reused when the same fixture repeats. |
+
+The browser stores the app shell in Cache Storage and a demo snapshot in IndexedDB. The sign-in session is separate in local storage. Score lists and player figures for real matches use short-lived memory caches and require network access for fresh data.
+
+## Trade-offs
+
+| Decision | Benefit | Cost or next step |
+| --- | --- | --- |
+| One worker with one clock and a queue per connection | Every fan follows the same ordered stream. A full queue disconnects the slow client so others can continue. | Multiple workers would run competing clocks. Scaling needs a single event producer, a shared database and shared event delivery. |
+| SQLite and a growing ball history | Transactions keep scores and predictions consistent. Reconnects can replay missed deliveries. | Storage grows over time. An ephemeral host can lose accounts and history on restart. Use durable storage, then plan retention and snapshots. |
+| Optional model calls | Delivery updates continue during provider delays. Server code calculates the match statistics. | Invalid commentary leaves the fixture text in place. When AI moderation is enabled and cannot classify a message, the server rejects it. |
+| Poll real scores only while the panel is visible | The server shares a short cache across viewers. Player details load only for a selected match. | Scores can lag and some matches lack player figures. Stale data is labelled. A direct retry contacts SportScore from the browser. |
+
+For setup, test access, routes and the AI usage log, see the [README](README.md).
