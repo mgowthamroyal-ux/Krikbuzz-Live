@@ -3,7 +3,8 @@ import asyncio
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-import hashlib, json, os, re, secrets, sqlite3, time
+import hashlib, json, os, re, secrets, time, logging
+from storage import Database
 from typing import Literal
 from fastapi import FastAPI, HTTPException, Header, Depends, WebSocket, Query, Request
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
@@ -19,6 +20,7 @@ import match_ai
 
 DIST=ROOT/"dist"
 FIXTURE=json.loads((DIST/"match.json").read_text(encoding="utf-8"))
+DATABASE_URL=os.getenv("DATABASE_URL", "").strip()
 DB_PATH=os.getenv("DB_PATH",str(ROOT/"krikbuzz.sqlite3"))
 BUCKETS=("0-5","6-10","11+")
 INTERVAL=2.8
@@ -26,62 +28,54 @@ subscribers={}
 jobs=set()
 limits=defaultdict(deque)
 inflight_narration={}
-db: sqlite3.Connection
+db: Database
 live: dict = {}
-
-def database():
-    conn=sqlite3.connect(DB_PATH)
-    conn.row_factory=sqlite3.Row
-    conn.executescript("""
-    PRAGMA journal_mode=WAL;
-    PRAGMA foreign_keys=ON;
-    CREATE TABLE IF NOT EXISTS users(
-      id INTEGER PRIMARY KEY,name TEXT,email TEXT UNIQUE,salt BLOB,secret BLOB,role TEXT DEFAULT 'fan',points INTEGER DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS sessions(hash BLOB PRIMARY KEY,uid INTEGER REFERENCES users(id),expires REAL);
-    CREATE TABLE IF NOT EXISTS balls(seq INTEGER PRIMARY KEY,cycle INTEGER,position INTEGER,payload TEXT);
-    CREATE INDEX IF NOT EXISTS innings ON balls(cycle,seq);
-    CREATE TABLE IF NOT EXISTS predictions(
-      uid INTEGER REFERENCES users(id),cycle INTEGER,innings INTEGER,over INTEGER,bucket TEXT,points INTEGER,runs INTEGER,
-      PRIMARY KEY(uid,cycle,innings,over));
-    CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),text TEXT,created REAL);
-    CREATE TABLE IF NOT EXISTS commentary_cache(
-      cache_key TEXT PRIMARY KEY,position INTEGER,model TEXT,choice TEXT,text TEXT,created REAL);
-    """)
-    return conn
+tick_lock: asyncio.Lock
+log = logging.getLogger("uvicorn.error")
+BALL_INSERT = "INSERT INTO balls(seq,cycle,position,payload) VALUES(?,?,?,?)"
+LATEST = "SELECT payload FROM balls ORDER BY seq DESC LIMIT 1"
 
 def event(index,cycle,seq):
     return dict(FIXTURE[index], type="ball",matchId="demo",innings=2,cycle=cycle,seq=seq,position=index,
                 createdAt=int(time.time()*1000))
 
-def persist(b):
-    db.execute("INSERT INTO balls VALUES(?,?,?,?)",(b['seq'],b['cycle'],b['position'],json.dumps(b)))
+def ball_values(b):
+    return (b["seq"], b["cycle"], b["position"], json.dumps(b))
 
-def history(since=0,cycle=None):
-    sql="SELECT payload FROM balls WHERE seq>?"
-    args=[since]
+async def history(since=0, cycle=None, *, tx=None):
+    sql = "SELECT payload FROM balls WHERE seq>?"
+    args = [since]
     if cycle is not None:
-        sql+=" AND cycle=?"
+        sql += " AND cycle=?"
         args.append(cycle)
-    return [json.loads(row[0]) for row in db.execute(sql+" ORDER BY seq",args)]
+    rows = await (tx or db).all(sql + " ORDER BY seq", args)
+    return [json.loads(row["payload"]) for row in rows]
 
-def standings():
-    return [dict(x) for x in db.execute("SELECT id AS userId,name,points FROM users WHERE role='fan' ORDER BY points DESC,id")]
+async def standings(tx=None):
+    rows = await (tx or db).all(
+        """SELECT id AS "userId",name,points FROM users WHERE role='fan' ORDER BY points DESC,id""")
+    return [dict(row) for row in rows]
 
 def score(bucket,runs):
     actual=0 if runs<6 else 1 if runs<=10 else 2
     return (10,3,0)[abs(BUCKETS.index(bucket)-actual)]
 
-def settle(b):
-    run_count=sum(x['runs'] for x in history(cycle=b['cycle']) if x['over']==b['over'])
-    rows=db.execute("SELECT uid,bucket FROM predictions WHERE cycle=? AND over=? AND points IS NULL",
-                    (b["cycle"],b["over"])).fetchall()
-    result={}
-    for uid,bucket in rows:
-        points=score(bucket,run_count)
-        db.execute("UPDATE predictions SET runs=?,points=? WHERE uid=? AND cycle=? AND over=?",
-                   (run_count,points,uid,b["cycle"],b["over"]))
-        db.execute("UPDATE users SET points=points+? WHERE id=?",(points,uid))
-        result[uid]=dict(points=points,runs=run_count,bucket=bucket,over=b['over'])
+async def settle(tx, b):
+    rows = await tx.all(
+        "SELECT uid,bucket FROM predictions WHERE cycle=? AND innings=? AND over=? AND points IS NULL",
+        (b["cycle"], b["innings"], b["over"]))
+    if not rows:
+        return {}
+    innings = await history(cycle=b["cycle"], tx=tx)
+    runs = sum(x["runs"] for x in innings if x["over"] == b["over"])
+    result = {}
+    for row in rows:
+        uid, bucket = row["uid"], row["bucket"]
+        result[uid] = dict(points=score(bucket, runs), runs=runs, bucket=bucket, over=b["over"])
+    await tx.many("UPDATE predictions SET runs=?,points=? WHERE uid=? AND cycle=? AND innings=? AND over=?",
+                  [(runs, r["points"], uid, b["cycle"], b["innings"], b["over"]) for uid, r in result.items()])
+    await tx.many("UPDATE users SET points=points+? WHERE id=?",
+                  [(r["points"], uid) for uid, r in result.items()])
     return result
 
 def spawn(coroutine):
@@ -110,11 +104,11 @@ def delivery_cache_key(b, model=None):
                      sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-def cached_narration(cache_key, b):
-    row = db.execute(
+async def cached_narration(cache_key, b):
+    row = await db.one(
         "SELECT choice,text FROM commentary_cache WHERE cache_key=? AND choice=?",
         (cache_key, match_ai.CACHE_MODE),
-    ).fetchone()
+    )
     if not row:
         return None
     text = row["text"]
@@ -122,12 +116,15 @@ def cached_narration(cache_key, b):
         return text
     return None
 
-def save_narration(cache_key, b, choice, text):
+async def save_narration(cache_key, b, choice, text):
     if choice != match_ai.CACHE_MODE or not match_ai.validate_commentary(text, b):
         return False
-    with db:
-        db.execute(
-            "INSERT OR REPLACE INTO commentary_cache(cache_key,position,model,choice,text,created) VALUES(?,?,?,?,?,?)",
+    async with db.transaction() as tx:
+        await tx.execute(
+            """INSERT INTO commentary_cache(cache_key,position,model,choice,text,created)
+               VALUES(?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET
+               position=excluded.position,model=excluded.model,choice=excluded.choice,
+               text=excluded.text,created=excluded.created""",
             (cache_key, b.get("position"), match_ai.MODEL, choice, text, time.time()),
         )
     return True
@@ -136,14 +133,14 @@ async def _fetch_narration(cache_key, b):
     try:
         choice, line, validated = await match_ai.narration_choice(b)
         if validated:
-            save_narration(cache_key, b, choice, line)
+            await save_narration(cache_key, b, choice, line)
         return line
     finally:
         inflight_narration.pop(cache_key, None)
 
 async def enrich(b):
     cache_key = delivery_cache_key(b)
-    line = cached_narration(cache_key, b)
+    line = await cached_narration(cache_key, b)
     if line is None:
         task = inflight_narration.get(cache_key)
         if task is None:
@@ -154,49 +151,74 @@ async def enrich(b):
         updated = dict(b, commentary=line)
         if b is live or b.get("seq") == live.get("seq"):
             b["commentary"] = line
-        with db:
-            db.execute("UPDATE balls SET payload=? WHERE seq=?", (json.dumps(updated), b["seq"]))
+        async with db.transaction() as tx:
+            await tx.execute("UPDATE balls SET payload=? WHERE seq=?", (json.dumps(updated), b["seq"]))
         publish({"type": "commentary", "seq": b["seq"], "text": line})
 
-def advance():
+async def advance():
     global live
-    index=(live['position']+1)%len(FIXTURE)
-    b=event(index,live['cycle']+int(index==0),live['seq']+1)
-    # The transaction has no await, so a pick cannot race its over's lock.
-    complete=b["legal"] and b["ball"]==6
-    with db:
-        persist(b)
+    async with tick_lock:
+        async with db.transaction(match=True) as tx:
+            # An older instance can finish a tick during a Render deployment.
+            # Reconcile committed deliveries before assigning a new sequence.
+            missed = await history(live["seq"], tx=tx) if db.pool else []
+            if not missed:
+                index = (live["position"] + 1) % len(FIXTURE)
+                b = event(index, live["cycle"] + int(index == 0), live["seq"] + 1)
+                complete = b["legal"] and b["ball"] == 6
+                await tx.execute(BALL_INSERT, ball_values(b))
+                if complete:
+                    awarded = await settle(tx, b)
+                    board = await standings(tx)
+        if missed:
+            for previous in missed:
+                live = previous
+                publish(live)
+            return live
+        live = b
+        publish(b)
         if complete:
-            awarded=settle(b)
-    live=b
-    publish(b)
-    if complete:
-        publish({"type":"standings","leaderboard":standings(),"scored":awarded})
-    if match_ai.ENABLED:
-        spawn(enrich(b))
-    return b
+            publish({"type":"standings", "leaderboard":board, "scored":awarded})
+        if match_ai.ENABLED:
+            spawn(enrich(b))
+        return b
 
 async def clock():
+    wait = INTERVAL
     while True:
-        await asyncio.sleep(INTERVAL)
-        advance()
+        await asyncio.sleep(wait)
+        started = time.monotonic()
+        try:
+            await advance()
+        except Exception as exc:
+            # Retry after an interrupted connection without advancing local state.
+            log.warning("Delivery paused (%s), retrying", type(exc).__name__)
+        wait = max(0.05, INTERVAL - (time.monotonic() - started))
+
+async def restore_match():
+    async with db.transaction(match=True) as tx:
+        row = await tx.one(LATEST)
+        if row:
+            return json.loads(row["payload"])
+        seed = []
+        for index, item in enumerate(FIXTURE):
+            ball = event(index, 1, index + 1)
+            seed.append(ball_values(ball))
+            if item["legalBalls"] == 104:
+                break
+        await tx.many(BALL_INSERT, seed)
+        return ball
 
 @asynccontextmanager
 async def lifespan(app):
-    global db,live
-    db=database()
-    row=db.execute("SELECT payload FROM balls ORDER BY seq DESC LIMIT 1").fetchone()
-    if row:
-        live=json.loads(row[0])
-    else:
-        with db:
-            for index,item in enumerate(FIXTURE):
-                live=event(index,1,index+1)
-                persist(live)
-                if item['legalBalls']==104:
-                    break
-    spawn(clock())
+    global db, live, tick_lock
+    db = Database(DATABASE_URL, DB_PATH)
+    tick_lock = asyncio.Lock()
     try:
+        await db.open()
+        live = await restore_match()
+        log.info("Match storage ready (%s)", "PostgreSQL" if db.pool else "SQLite")
+        spawn(clock())
         yield
     finally:
         pending=tuple(jobs) + tuple(inflight_narration.values())
@@ -205,7 +227,7 @@ async def lifespan(app):
         await asyncio.gather(*pending,return_exceptions=True)
         inflight_narration.clear()
         subscribers.clear()
-        db.close()
+        await db.close()
 
 app=FastAPI(title="Krikbuzz Live",lifespan=lifespan)
 app.mount("/assets",StaticFiles(directory=DIST/"assets"),name="assets")
@@ -278,19 +300,21 @@ def password_hash(password,salt):
 def token_hash(token):
     return hashlib.sha256(token.encode()).digest()
 
-def new_session(uid):
-    token=secrets.token_urlsafe(32)
-    with db:
-        db.execute("DELETE FROM sessions WHERE expires<?",(time.time(),))
-        db.execute("INSERT INTO sessions VALUES(?,?,?)",(token_hash(token),uid,time.time()+86400*7))
-    user=dict(db.execute("SELECT id,name,role FROM users WHERE id=?",(uid,)).fetchone())
-    return {"token":token,"user":user}
+async def new_session(tx, uid):
+    token = secrets.token_urlsafe(32)
+    await tx.execute("DELETE FROM sessions WHERE expires<?", (time.time(),))
+    await tx.execute("INSERT INTO sessions VALUES(?,?,?)", (token_hash(token),uid,time.time()+86400*7))
+    account = await tx.one("SELECT id,name,role FROM users WHERE id=?", (uid,))
+    return {"token":token, "user":dict(account)}
 
 async def user(authorization:str=Header(default="")):
-    token=authorization.removeprefix("Bearer ")
-    row=db.execute("SELECT u.id,u.name,u.role FROM users u JOIN sessions s ON s.uid=u.id WHERE s.hash=? AND s.expires>?",
-                   (token_hash(token),time.time())).fetchone()
-    if token==authorization or not row:
+    token = authorization.removeprefix("Bearer ")
+    if token == authorization:
+        raise HTTPException(401,"Sign in to continue.")
+    row = await db.one(
+        "SELECT u.id,u.name,u.role FROM users u JOIN sessions s ON s.uid=u.id WHERE s.hash=? AND s.expires>?",
+        (token_hash(token),time.time()))
+    if not row:
         raise HTTPException(401,"Sign in to continue.")
     return dict(row)
 
@@ -302,27 +326,31 @@ async def signup(data:Signup,request:Request):
         raise HTTPException(422,"Enter a valid name and email.")
     salt=secrets.token_bytes(16)
     secret=await asyncio.to_thread(password_hash,data.password,salt)
-    try:
-        with db:
-            uid=db.execute("INSERT INTO users(name,email,salt,secret) VALUES(?,?,?,?)",
-                           (data.name.strip(),email,salt,secret)).lastrowid
-    except sqlite3.IntegrityError:
-        raise HTTPException(409,"Email already registered.")
-    publish({"type":"standings","leaderboard":standings(),"scored":{}})
-    return new_session(uid)
+    async with db.transaction() as tx:
+        row = await tx.one(
+            """INSERT INTO users(name,email,salt,secret) VALUES(?,?,?,?)
+               ON CONFLICT(email) DO NOTHING RETURNING id""",
+            (data.name.strip(),email,salt,secret))
+        if not row:
+            raise HTTPException(409,"Email already registered.")
+        session = await new_session(tx, row["id"])
+        board = await standings(tx)
+    publish({"type":"standings","leaderboard":board,"scored":{}})
+    return session
 
 @app.post("/api/auth/login")
 async def login(data:Login,request:Request):
     check_rate(("auth",request.client.host if request.client else "unknown"),20,60)
-    row=db.execute("SELECT * FROM users WHERE email=?",(data.email.strip().lower(),)).fetchone()
+    row=await db.one("SELECT * FROM users WHERE email=?",(data.email.strip().lower(),))
     if not row or not secrets.compare_digest(row["secret"],await asyncio.to_thread(password_hash,data.password,row["salt"])):
         raise HTTPException(401,"Incorrect email or password.")
-    return new_session(row["id"])
+    async with db.transaction() as tx:
+        return await new_session(tx, row["id"])
 
 @app.post("/api/auth/logout")
 async def logout(who=Depends(user),authorization:str=Header()):
-    with db:
-        db.execute("DELETE FROM sessions WHERE hash=?",(token_hash(authorization.removeprefix("Bearer ")),))
+    async with db.transaction() as tx:
+        await tx.execute("DELETE FROM sessions WHERE hash=?",(token_hash(authorization.removeprefix("Bearer ")),))
     return {"status":"ok"}
 
 @app.get("/api/matches")
@@ -331,40 +359,42 @@ async def matches():
 
 @app.get("/api/matches/demo/balls")
 async def balls(since:int=Query(0,ge=0)):
-    return {"balls":history(since)}
+    return {"balls":await history(since)}
 
 @app.post("/api/matches/demo/simulate")
 async def simulate(who=Depends(user)):
     if who["role"]!="admin":
         raise HTTPException(403,"Admins only.")
-    return advance()
+    return await advance()
 
 @app.post("/api/matches/demo/predictions")
 async def predict(data:Pick,who=Depends(user)):
     if who["role"]!="fan":
         raise HTTPException(403,"Fan accounts only.")
-    if data.innings!=2 or data.over!=live["over"]+1:
-        raise HTTPException(409,"Choose the next open over.")
-    try:
-        with db:
-            db.execute("INSERT INTO predictions(uid,cycle,innings,over,bucket) VALUES(?,?,?,?,?)",
-                       (who['id'],live["cycle"],2,data.over,data.bucket))
-    except sqlite3.IntegrityError:
-        raise HTTPException(409,"You already picked this over.")
+    async with db.transaction(match=True) as tx:
+        current = json.loads((await tx.one(LATEST))["payload"])
+        if data.innings != current["innings"] or data.over != current["over"] + 1:
+            raise HTTPException(409,"Choose the next open over.")
+        pick = await tx.execute(
+            "INSERT INTO predictions(uid,cycle,innings,over,bucket) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
+            (who["id"], current["cycle"], data.innings, data.over, data.bucket))
+        if pick.rowcount != 1:
+            raise HTTPException(409,"You already picked this over.")
+
     return data.model_dump()
 
 @app.get("/api/matches/demo/predictions")
 async def predictions(who=Depends(user)):
-    rows=db.execute("SELECT over,bucket,points,runs FROM predictions WHERE uid=? AND cycle=?",(who['id'],live['cycle']))
+    rows=await db.all("SELECT over,bucket,points,runs FROM predictions WHERE uid=? AND cycle=?",(who['id'],live['cycle']))
     return {"predictions":{r['over']:dict(r) for r in rows}}
 
 @app.get("/api/matches/demo/leaderboard")
 async def leaderboard():
-    return {"leaderboard":standings()}
+    return {"leaderboard":await standings()}
 
 @app.get("/api/matches/demo/chat")
 async def messages():
-    rows=db.execute("SELECT c.id,uid AS userId,name,text FROM chat c JOIN users u ON c.uid=u.id ORDER BY c.id DESC LIMIT 100").fetchall()
+    rows=await db.all('SELECT c.id,uid AS "userId",name,text FROM chat c JOIN users u ON c.uid=u.id ORDER BY c.id DESC LIMIT 100')
     return {"messages":[dict(r) for r in reversed(rows)]}
 
 @app.post("/api/matches/demo/chat")
@@ -373,8 +403,10 @@ async def send(data:Message,who=Depends(user)):
     text=data.text.strip()
     if not text or await match_ai.abusive(text):
         raise HTTPException(422,"Please keep fan chat respectful.")
-    with db:
-        index=db.execute("INSERT INTO chat(uid,text,created) VALUES(?,?,?)",(who['id'],text,time.time())).lastrowid
+    async with db.transaction() as tx:
+        row = await tx.one("INSERT INTO chat(uid,text,created) VALUES(?,?,?) RETURNING id", (who["id"],text,time.time()))
+        index = row["id"]
+
     msg=dict(type="chat",id=index,userId=who["id"],name=who["name"],text=text)
     publish(msg)
     return msg
@@ -382,7 +414,7 @@ async def send(data:Message,who=Depends(user)):
 @app.post("/api/matches/demo/ask")
 async def ask(data:Ask,request:Request):
     check_rate(("ask",request.client.host if request.client else "unknown"),30,60)
-    return await match_ai.answer(data.question,history(cycle=live["cycle"]))
+    return await match_ai.answer(data.question,await history(cycle=live["cycle"]))
 
 @app.websocket("/ws")
 async def stream(ws:WebSocket,matchId:str,since:int=0,ui:int=0):
@@ -397,12 +429,12 @@ async def stream(ws:WebSocket,matchId:str,since:int=0,ui:int=0):
     async def sender():
         cursor=since
         while cursor<watermark:
-            chunk=db.execute("SELECT seq,payload FROM balls WHERE seq>? AND seq<=? ORDER BY seq LIMIT 128",(cursor,watermark)).fetchall()
+            chunk=await db.all("SELECT seq,payload FROM balls WHERE seq>? AND seq<=? ORDER BY seq LIMIT 128",(cursor,watermark))
             if not chunk:
                 break
-            for seq,payload in chunk:
-                await ws.send_text(payload)
-                cursor=seq
+            for row in chunk:
+                await ws.send_text(row["payload"])
+                cursor=row["seq"]
         if ui:
             await ws.send_json({"type":"ready"})
         while True:

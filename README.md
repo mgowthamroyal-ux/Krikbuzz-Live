@@ -12,7 +12,7 @@ Krikbuzz Live is a cricket match centre built for the **AccioJob India AI Open**
 | Fan | Open the profile circle, select **Create fan account**, enter a name, a unique test email and a disposable password of 8–128 characters. Select **Create account**. | Submit a prediction before the next over starts. Send a message and check it in another window. Sign out and sign in again with the same email and password. |
 | Admin (local) | Create a second local fan account, then follow the role setup below. | Sign back in, open the profile and choose **Simulate one delivery**. Only admins can advance the clock manually. |
 
-There are no pre-created accounts or shared passwords. Public registration always creates a fan. The hosted demo can take time to wake up and a reset of its temporary filesystem can remove test accounts.
+There are no pre-created accounts or shared passwords. Public registration always creates a fan. The hosted demo can take time to wake up. Accounts belong to the configured database. Switching to an empty database requires fresh signups.
 
 ## Feature status
 
@@ -55,7 +55,7 @@ For live matches and results, the app opens the summary immediately. It requests
 - **Real-time WebSocket broadcasting & recovery** — Streams live deliveries, commentary updates, chat messages, and leaderboard standings over `/ws`. Reconnecting clients send `?since=<seq>`; the server replays missed balls in order up to a captured watermark before flushing live queued events.
 - **Predictions & live leaderboard** — One prediction per fan per over (`0–5`, `6–10`, or `11+`), enforced by the database primary key and locked the moment the over starts. Awards `+10` points for an exact match, `+3` for an adjacent range, and `0` otherwise.
 - **Moderated fan chat** — Real-time chat capped at `5` attempts per `10` seconds per fan, combining a local word-list check with optional Gemini moderation (fails closed with HTTP `422` when a configured moderation request fails).
-- **Grounded Gemini AI features** — Asynchronous, non-blocking Gemini commentary generation validated against actual delivery facts (checks for unsupported names, shots and statistics), cached in SQLite under `generated_v1` with exponential backoff and accurate fixture fallback. *Ask the Match* answers questions strictly from stored deliveries and refuses unsupported queries.
+- **Grounded Gemini AI features** — Asynchronous, non-blocking Gemini commentary generation validated against actual delivery facts (checks for unsupported names, shots and statistics), cached in the database under `generated_v1` with exponential backoff and accurate fixture fallback. *Ask the Match* answers questions strictly from stored deliveries and refuses unsupported queries.
 - **Responsive UI & accessibility** — Mobile (`320px`–`430px`), tablet (`768px`), and desktop layouts with `>=40–44px` mobile tap targets, `16px` form inputs, visible keyboard focus styles, `aria-current="page"` navigation sync, and clean loading/empty/error states.
 - **Bonus: Voice *Ask the Match* & Offline Scorecard PWA** — Browser speech input (`SpeechRecognition` / `webkitSpeechRecognition`), installable manifest & PNG icons, service worker shell caching (excluding `/api/*`, `/ws`, and `Authorization` requests), IndexedDB persistence for actual match deliveries, `OFFLINE` badge with last-updated timestamp, disabled interactive controls offline, and automatic single-socket reconnect.
 
@@ -66,7 +66,7 @@ For live matches and results, the app opens the summary immediately. It requests
 | Layer | Technology |
 |---|---|
 | Backend | Python, FastAPI, Uvicorn (single worker), WebSockets |
-| Database | SQLite (`WAL` mode, foreign keys enabled) |
+| Database | PostgreSQL via Psycopg for hosting, SQLite with write-ahead logging for local use |
 | AI Integration | Google Gemini API (OpenAI-compatible Chat Completions via `httpx`) |
 | Config | `python-dotenv` (`.env` loaded before AI initialization) |
 | Frontend | Vanilla HTML, CSS, JavaScript, custom bundled fonts & SVG sprite |
@@ -91,7 +91,7 @@ git clone https://github.com/mgowthamroyal-ux/Krikbuzz-Live.git
 cd Krikbuzz-Live
 ```
 
-The server creates its SQLite tables on first start. To enable AI, copy [.env.example](.env.example) to `.env` before starting the server and set the three AI variables listed below. You can skip this step to try the local fallback.
+With `DATABASE_URL` empty, the server creates its SQLite tables on first start. To enable AI, copy [.env.example](.env.example) to `.env` before starting the server and set the three AI variables listed below. You can skip this step to try the local fallback.
 
 ### Windows (PowerShell)
 
@@ -113,7 +113,7 @@ Open [the local app](http://127.0.0.1:8000) and use the [test login instructions
 
 ### Local admin role
 
-Use the same project directory and database as the running local server. Replace `your-email@example.com` with the email of the local account you created. Run the command for your platform in a second terminal.
+Use the same project directory and database as the running local server. The role command changes the configured database. Leave `DATABASE_URL` empty for a local SQLite demo. Replace `your-email@example.com` with the email of the local account you created. Run the command for your platform in a second terminal.
 
 **Windows PowerShell**
 
@@ -142,7 +142,8 @@ Configure these in the server environment or in a local `.env` file (excluded fr
 | `AI_URL` | Full HTTPS OpenAI-compatible chat completions endpoint (for Gemini: `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`) |
 | `AI_MODEL` | Model identifier (for example: `gemini-3.5-flash-lite`) |
 | `AI_KEY` | Provider API secret stored only in the server environment or local `.env` |
-| `DB_PATH` | Optional filesystem path for the SQLite database file (recommended on a persistent disk in production) |
+| `DATABASE_URL` | Optional private PostgreSQL connection string. Takes precedence over `DB_PATH`. Keep it in the host's environment settings. |
+| `DB_PATH` | Optional SQLite path. Defaults to `krikbuzz.sqlite3` beside `server.py`. |
 | `PORT` | Optional listening port (defaults to `8000`) |
 
 When `AI_URL`, `AI_MODEL`, or `AI_KEY` is missing, `match_ai.ENABLED` stays `False` and the server falls back cleanly to fixture commentary, rule-based *Ask the Match* answers, and the local chat word-list filter.
@@ -178,7 +179,7 @@ Interactive HTTP request/response schemas are available at `/docs` on the runnin
 
 ## WebSocket & Reconnection Mechanism
 
-1. Each delivery in `server.py` gets a strictly increasing integer `seq` that persists in SQLite and never resets across demo chase loops.
+1. Each delivery in `server.py` gets a strictly increasing integer `seq` that persists in the configured database and never resets across demo chase loops.
 2. When a client connects to `/ws?matchId=demo&since=<last_seq>&ui=1`, the server registers the client's send queue and captures `watermark = live["seq"]` in a single uninterrupted event-loop turn.
 3. The server replays all stored balls with `since < seq <= watermark` in ascending order, sends `{"type":"ready"}` when `ui=1`, and then flushes queued live messages in order.
 4. On the client, `onBall()` ignores any ball with `seq <= lastSeen` (preventing duplicates) and triggers a reconnect on any sequence gap. Slow clients whose queues overflow are disconnected cleanly (`1013`) so they can replay from their last seen sequence.
@@ -196,6 +197,7 @@ The entries below summarize development requests and the checks used to evaluate
 | ChatGPT / Codex | Generated patches and tests for the SportScore feed, result filtering, selectable scorecards and recovery during provider outages. | Checked fixtures against start times and scores. Tested missing figures, duplicate fixtures, delayed responses and retention of the last matching card. |
 | ChatGPT / Codex | Drafted the architecture notes, setup template and reviewer steps. | Compared the documented routes, environment variables and database fields with the source. |
 | ChatGPT / Codex | Reproduced a question about yesterday returning the current score. Drafted the question checks and regression tests. | Tested unsupported dates, teams, time windows and current-match questions, including the two-ball recap. |
+| ChatGPT / Codex | Added optional PostgreSQL storage, adapted the admin script and wrote a restart test. | Tested with temporary SQLite and local PostgreSQL databases. Checked session recovery, chat, ordered deliveries, rollback and scoring after a retry. |
 
 ## Gemini AI Integration
 
@@ -203,7 +205,7 @@ The entries below summarize development requests and the checks used to evaluate
 
 - **Non-blocking generation:** `advance()` persists and broadcasts each ball immediately before spawning `enrich(b)` in the background. Live scoreboard updates never wait on Gemini.
 - **Strict grounding validator:** `generate_commentary(b)` passes only factual ball fields (`batter`, `bowler`, `label`, `runs`, `extra`, `wicket`, `legal`, `total`, `wickets`). `validate_commentary()` checks single-sentence formatting, allowed player names, outcome consistency (`0/1/2/3/4/6`, `wide`, `no-ball`, `wicket`), numeric accuracy, and blocks invented shot directions, fielding positions, dismissal methods, or match statistics.
-- **Caching & deduplication:** Validated sentences are cached in SQLite `commentary_cache` under `choice='generated_v1'` keyed by model + delivery facts (excluding legacy template-selection entries). Concurrent requests for identical deliveries share one in-flight task via `inflight_narration`.
+- **Caching & deduplication:** Validated sentences are cached in `commentary_cache` under `choice='generated_v1'` keyed by model + delivery facts (excluding legacy template-selection entries). Concurrent requests for identical deliveries share one in-flight task via `inflight_narration`.
 - **Rate limits & fallback:** HTTP `429` (honouring numeric `Retry-After`), HTTP `5xx`, and timeouts trigger exponential backoff (`2 s` to `60 s`) and fall back accurately to fixture commentary.
 - **Ask the Match & moderation:** *Ask the Match* handles common intents locally and uses Gemini only to classify unmatched questions; all numbers are computed on the server. Chat moderation combines regex filtering with Gemini review and fails closed when enabled.
 
@@ -229,11 +231,17 @@ Run from the project root in PowerShell.
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-- A local run on Python 3.12 passed 31 tests. The 16 tests in `test_krikbuzz.py` exercise the demo, access controls, AI behavior and PWA. The 15 tests in `test_cricket_scores.py` cover the feed, scorecards, failure recovery and Windows UTF-8 handling. Mocked responses allow these tests to run without live provider credentials.
+- A local run on Python 3.12 passed 32 tests. The restart test in `test_storage.py` checks the saved match and fan data across two restarts. The 16 tests in `test_krikbuzz.py` exercise the demo, access controls, AI behavior and PWA. The 15 tests in `test_cricket_scores.py` cover the feed, scorecards, failure recovery and Windows UTF-8 handling. Mocked responses allow these tests to run without live provider credentials.
 - **Known test-environment flake:** `starlette 1.11.2` + `Python 3.14` intermittently raises `concurrent.futures._base.CancelledError` inside `TestClient.websocket_connect.__exit__` during teardown on `test_live_and_ordered_replay` / `test_chat_and_questions` (after their assertions execute). Both tests passed individually in prior runs, and live Uvicorn WebSocket connections are unaffected.
 - **Syntax checks:** `node --check dist/app.js` (`0`), `node --check dist/sw.js` (`0`), `py_compile` on the Python modules (`0`).
 
-### Real-time 50-client WebSocket performance test (local loopback `127.0.0.1`)
+### PostgreSQL checks on a temporary local server
+
+The restart test ran against a separate PostgreSQL database. A fan signed up, posted a message and picked a run range for over 19. After a restart, the same session still worked. The test interrupted the last ball of the over before commit. Retrying saved the ball once and awarded 10 points once. After a second restart, the history, chat and leaderboard still matched.
+
+A local WebSocket run received all 500 updates for 50 clients in order. Five reconnecting clients each recovered three missed deliveries before the next ball. Repeat the test on the deployed URL to measure hosting and network delays.
+
+### Earlier real-time 50-client WebSocket performance test (local loopback `127.0.0.1`)
 
 - Connected clients: `50 / 50`
 - Deliveries received (`10` consecutive balls): `500 / 500`
@@ -247,7 +255,7 @@ Run from the project root in PowerShell.
 
 *(Loopback measurements reflect local machine performance; deployed internet latency depends on hosting region and client network.)*
 
-### Public WebSocket check on 25 December 2026
+### Public WebSocket check on 25 December 2026 (before PostgreSQL support)
 
 An external test connected 50 read-only clients to the running Render demo. After all clients caught up, each received sequences 148 to 157 in order. For these 500 deliveries, the median observed delay was 103 ms and the maximum was 144 ms. Five clients disconnected for three balls, then recovered every missed ball in order before continuing live.
 
@@ -273,12 +281,23 @@ A local Chromium check opened the scorecard and Ask the Match at widths of 320, 
 
 ## Deployment Instructions
 
-Use a Python host that supports WebSockets. For accounts, points and history to survive an instance replacement, put the SQLite database on a persistent disk.
+Use a Python host that supports WebSockets. For persistent storage on a host with a temporary filesystem, use an external PostgreSQL database. SQLite also works on a persistent disk.
+
+### Render with PostgreSQL
+
+1. Create a dedicated PostgreSQL database in a region close to the web service. For example, in Neon select **Connect**, choose the database and copy the connection string with its TLS settings intact.
+2. In the Render web service, open **Environment** and add the private value as `DATABASE_URL`. Keep the existing AI settings. Keep the URL out of Git, logs and screenshots.
+3. Deploy the code that includes `storage.py` and the updated requirements. Look for `Match storage ready (PostgreSQL)` in the service logs. Check the connection settings if startup fails. A configured database failure stops startup to prevent accidental writes to a different database.
+4. In a private window, create a test fan, post a message and note the latest sequence at `/api/matches`. Restart the service. Check that login works, the message remains and the sequence resumes.
+
+A new database starts with a seeded demo and no users. Switching databases does not import SQLite accounts, chat, picks or history. Back up or migrate any data you need before changing hosts or redeploying. A sleeping web service pauses the demo clock. Watch storage and compute quotas as deliveries accumulate.
+
+### Service settings
 
 - **Build command:** `python -m pip install -r requirements.txt`
 - **Start command (also in `Procfile`):** `python -m uvicorn server:app --host 0.0.0.0 --port $PORT --workers 1`
-- **Environment variables:** Set `DB_PATH` to a file on the mounted persistent disk, plus `AI_URL`, `AI_MODEL`, and `AI_KEY` if enabling Gemini.
-- **Important:** Run exactly **one worker and one replica** because the match clock, SQLite database, and WebSocket broadcast fan-out live in a single process.
+- Set `DATABASE_URL` for PostgreSQL or `DB_PATH` for a persistent SQLite disk. To enable Gemini, set `AI_URL`, `AI_MODEL` and `AI_KEY`.
+- Run **one worker and one replica** because the match clock and WebSocket queues live in a single process.
 
 After deploying, verify `/api/health`, `/manifest.webmanifest`, `/sw.js`, live WebSockets, AI commentary, reconnect recovery, and mobile layout over HTTPS in a private window.
 

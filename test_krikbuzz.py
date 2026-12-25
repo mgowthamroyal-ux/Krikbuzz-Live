@@ -8,6 +8,7 @@ import server as s
 
 class TestMatch(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(s, "DATABASE_URL", ""))
         self.temp=TemporaryDirectory()
         s.DB_PATH=str(Path(self.temp.name)/"test.sqlite")
         s.INTERVAL=3600
@@ -29,7 +30,7 @@ class TestMatch(unittest.TestCase):
     def step(self,n):
         async def advance():
             for _ in range(n):
-                s.advance()
+                await s.advance()
         self.client.portal.call(advance)
 
     def test_health_roles_and_tokens(self):
@@ -146,7 +147,7 @@ class TestMatch(unittest.TestCase):
                 while len(s.subscribers)<50:
                     await asyncio.sleep(.001)
                 start=time.perf_counter()
-                s.advance()
+                await s.advance()
                 while len(received)<50:
                     await asyncio.sleep(.001)
             for q in queues:
@@ -185,6 +186,7 @@ def make_fake_client(handler):
 
 class TestGeminiOptimization(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(s, "DATABASE_URL", ""))
         self.temp = TemporaryDirectory()
         s.DB_PATH = str(Path(self.temp.name) / "test.sqlite")
         s.INTERVAL = 3600
@@ -218,16 +220,16 @@ class TestGeminiOptimization(unittest.TestCase):
             return FakeResponse(200, generated)
 
         async def run():
-            with s.db:
-                s.persist(ball_c1)
-                s.persist(ball_c2)
+            with s.db.local:
+                s.db.local.execute(s.BALL_INSERT, s.ball_values(ball_c1))
+                s.db.local.execute(s.BALL_INSERT, s.ball_values(ball_c2))
             with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(handler)):
                 await s.enrich(ball_c1)
                 await s.enrich(ball_c2)
-            row_count = s.db.execute("SELECT COUNT(*) FROM commentary_cache").fetchone()[0]
-            choice = s.db.execute("SELECT choice FROM commentary_cache").fetchone()[0]
-            stored_c1 = json.loads(s.db.execute("SELECT payload FROM balls WHERE seq=900").fetchone()[0])
-            stored_c2 = json.loads(s.db.execute("SELECT payload FROM balls WHERE seq=1024").fetchone()[0])
+            row_count = s.db.local.execute("SELECT COUNT(*) FROM commentary_cache").fetchone()[0]
+            choice = s.db.local.execute("SELECT choice FROM commentary_cache").fetchone()[0]
+            stored_c1 = json.loads(s.db.local.execute("SELECT payload FROM balls WHERE seq=900").fetchone()[0])
+            stored_c2 = json.loads(s.db.local.execute("SELECT payload FROM balls WHERE seq=1024").fetchone()[0])
             return row_count, choice, stored_c1, stored_c2
 
         row_count, choice, stored_c1, stored_c2 = self.client.portal.call(run)
@@ -250,24 +252,24 @@ class TestGeminiOptimization(unittest.TestCase):
             return FakeResponse(200, valid_sentence)
 
         async def run():
-            with s.db:
-                s.persist(ball)
+            with s.db.local:
+                s.db.local.execute(s.BALL_INSERT, s.ball_values(ball))
             with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(bad_handler)):
                 await s.enrich(ball)
-            count_after_bad = s.db.execute("SELECT COUNT(*) FROM commentary_cache").fetchone()[0]
-            stored_after_bad = json.loads(s.db.execute("SELECT payload FROM balls WHERE seq=901").fetchone()[0])
+            count_after_bad = s.db.local.execute("SELECT COUNT(*) FROM commentary_cache").fetchone()[0]
+            stored_after_bad = json.loads(s.db.local.execute("SELECT payload FROM balls WHERE seq=901").fetchone()[0])
 
             # Insert a tampered cache row and verify it is rejected and replaced by validated AI output.
-            with s.db:
-                s.db.execute(
+            with s.db.local:
+                s.db.local.execute(
                     "INSERT OR REPLACE INTO commentary_cache(cache_key,position,model,choice,text,created) VALUES(?,?,?,?,?,?)",
                     (key, ball["position"], s.match_ai.MODEL, s.match_ai.CACHE_MODE, "Tampered fake text.", time.time()),
                 )
 
             with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(good_handler)):
                 await s.enrich(ball)
-            stored_after_good = json.loads(s.db.execute("SELECT payload FROM balls WHERE seq=901").fetchone()[0])
-            cached = s.db.execute("SELECT choice,text FROM commentary_cache WHERE cache_key=?", (key,)).fetchone()
+            stored_after_good = json.loads(s.db.local.execute("SELECT payload FROM balls WHERE seq=901").fetchone()[0])
+            cached = s.db.local.execute("SELECT choice,text FROM commentary_cache WHERE cache_key=?", (key,)).fetchone()
             return count_after_bad, stored_after_bad, stored_after_good, (cached["choice"], cached["text"])
 
         count_after_bad, stored_after_bad, stored_after_good, cached_pair = self.client.portal.call(run)
@@ -288,17 +290,17 @@ class TestGeminiOptimization(unittest.TestCase):
             return FakeResponse(200, generated)
 
         async def run():
-            with s.db:
-                s.persist(ball)
+            with s.db.local:
+                s.db.local.execute(s.BALL_INSERT, s.ball_values(ball))
                 # Simulate an old template-selection cache entry under the same key.
-                s.db.execute(
+                s.db.local.execute(
                     "INSERT OR REPLACE INTO commentary_cache(cache_key,position,model,choice,text,created) VALUES(?,?,?,?,?,?)",
                     (legacy_key, ball["position"], s.match_ai.MODEL, "action", ball["commentary"], time.time()),
                 )
             with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(handler)):
                 await s.enrich(ball)
-            stored = json.loads(s.db.execute("SELECT payload FROM balls WHERE seq=903").fetchone()[0])
-            cached = s.db.execute("SELECT choice,text FROM commentary_cache WHERE cache_key=?", (legacy_key,)).fetchone()
+            stored = json.loads(s.db.local.execute("SELECT payload FROM balls WHERE seq=903").fetchone()[0])
+            cached = s.db.local.execute("SELECT choice,text FROM commentary_cache WHERE cache_key=?", (legacy_key,)).fetchone()
             return stored["commentary"], (cached["choice"], cached["text"])
 
         commentary, cached_pair = self.client.portal.call(run)
@@ -385,16 +387,16 @@ class TestGeminiOptimization(unittest.TestCase):
             return FakeResponse(200, valid_sentence)
 
         async def run():
-            with s.db:
-                s.persist(ball)
+            with s.db.local:
+                s.db.local.execute(s.BALL_INSERT, s.ball_values(ball))
             with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(rate_limited)):
                 await s.enrich(ball)
                 self.assertTrue(s.match_ai.in_backoff())
                 # Second call during backoff must skip HTTP entirely.
                 await s.enrich(ball)
             self.assertEqual(calls, 1)
-            self.assertEqual(s.db.execute("SELECT COUNT(*) FROM commentary_cache").fetchone()[0], 0)
-            stored = json.loads(s.db.execute("SELECT payload FROM balls WHERE seq=902").fetchone()[0])
+            self.assertEqual(s.db.local.execute("SELECT COUNT(*) FROM commentary_cache").fetchone()[0], 0)
+            stored = json.loads(s.db.local.execute("SELECT payload FROM balls WHERE seq=902").fetchone()[0])
             self.assertEqual(stored["commentary"], ball["commentary"])
 
             # Timeout also activates backoff and returns fallback commentary.
@@ -441,7 +443,7 @@ class TestGeminiOptimization(unittest.TestCase):
                 with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(slow_handler)):
                     before = set(s.jobs)
                     t0 = time.perf_counter()
-                    ball = s.advance()
+                    ball = await s.advance()
                     elapsed = time.perf_counter() - t0
                     self.assertLess(elapsed, 0.25)
                     # Immediate ball event reached both subscribers before AI finished.
@@ -451,8 +453,8 @@ class TestGeminiOptimization(unittest.TestCase):
                     self.assertEqual((m2["type"], m2["seq"]), ("ball", ball["seq"]))
                     # Concurrent enrich for identical delivery shares the single in-flight call.
                     dup_ball = dict(ball, seq=ball["seq"] + 500)
-                    with s.db:
-                        s.persist(dup_ball)
+                    with s.db.local:
+                        s.db.local.execute(s.BALL_INSERT, s.ball_values(dup_ball))
                     extra_task = asyncio.create_task(s.enrich(dup_ball))
                     await asyncio.sleep(0.02)
                     release.set()
@@ -479,7 +481,7 @@ class TestGeminiOptimization(unittest.TestCase):
             with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(handler)):
                 self.assertTrue(await s.match_ai.abusive("you meanie"))
                 self.assertFalse(await s.match_ai.abusive("great match"))
-                reply = await s.match_ai.answer("Give me an update please", s.history(cycle=s.live["cycle"]))
+                reply = await s.match_ai.answer("Give me an update please", await s.history(cycle=s.live["cycle"]))
                 self.assertIn("India are", reply["answer"])
 
         self.client.portal.call(run)

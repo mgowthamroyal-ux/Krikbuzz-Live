@@ -12,7 +12,7 @@ flowchart TD
     Feed["cricket_scores.py"]
     Provider["SportScore"]
     Clock["Demo clock · dist/match.json"]
-    DB[("SQLite")]
+    DB[("PostgreSQL or SQLite")]
     Hub["WebSocket queues"]
     AI["match_ai.py"]
     Model["Gemini"]
@@ -42,7 +42,11 @@ The browser sends its last received sequence in `/ws?matchId=demo&since=42&ui=1`
 
 ## Data model
 
-SQLite uses write-ahead logging and foreign keys. The schema is created in `server.database()`. A cycle identifies one run through the demo fixture. Sequence numbers increase across cycles within the same database.
+The server creates tables and indexes through `storage.Database.open()`. Setting `DATABASE_URL` selects PostgreSQL with an asynchronous pool of up to six connections. Without a URL, the server opens local SQLite with write-ahead logging and foreign keys.
+
+A PostgreSQL transaction takes the same advisory lock for seeding, advancing the clock and accepting picks. This prevents a pick from slipping past the start of its over. A failed write rolls back the delivery and its points together. The next tick checks for any deliveries already committed before assigning another sequence.
+
+A cycle identifies one run through the demo fixture. Sequence numbers increase across cycles within the same database.
 
 | Table | Key | Stored data and relationships |
 | --- | --- | --- |
@@ -60,7 +64,7 @@ The browser stores the app shell in Cache Storage and a demo snapshot in Indexed
 | Decision | Benefit | Cost or next step |
 | --- | --- | --- |
 | One worker with one clock and a queue per connection | Every fan follows the same ordered stream. A full queue disconnects the slow client so others can continue. | Multiple workers would run competing clocks. Scaling needs a single event producer, a shared database and shared event delivery. |
-| SQLite and a growing ball history | Transactions keep scores and predictions consistent. Reconnects can replay missed deliveries. | Storage grows over time. An ephemeral host can lose accounts and history on restart. Use durable storage, then plan retention and snapshots. |
+| External PostgreSQL or local SQLite | A remote database survives replacement of the app server. SQLite keeps local setup simple. Both support ordered replay. | PostgreSQL adds network latency and requires a reachable database. SQLite needs a persistent disk for hosting. Monitor storage as history grows. |
 | Optional model calls | Delivery updates continue during provider delays. Server code calculates the match statistics. | Invalid commentary leaves the fixture text in place. When AI moderation is enabled and cannot classify a message, the server rejects it. |
 | Poll real scores only while the panel is visible | The server shares a short cache across viewers. Player details load only for a selected match. | Scores can lag and some matches lack player figures. Stale data is labelled. A direct retry contacts SportScore from the browser. |
 
