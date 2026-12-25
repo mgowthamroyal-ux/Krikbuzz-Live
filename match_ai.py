@@ -322,23 +322,51 @@ async def narration(b):
     _, line, _ = await narration_choice(b)
     return line
 
+# Only the current demo chase is available. Check the whole question before
+# matching keywords or letting the model choose an intent. Otherwise a word
+# like "score" can turn a question about a different match into today's total.
+_CHASE_WORDS = frozenset("""
+    a about am an and are as at be bring brief briefly can chase could cricket
+    current currently demo did do does far for from game get give going has
+    have here how i in innings is it latest like live m match me my now of on
+    our out please pls quick re right s share show so standing status tell
+    the this to today up update us was we what whats which who whom whos with
+    would you
+    india indian ind australia australian aus first second team teams batting
+    ball balls deliveries delivery lasttwo miss missed recent recap happened
+    score scores scored scoring scorecard total totals made got number run runs
+    many much highest top leading most lead batter batsman scorer runscorer player
+    required need needs needed target win chasing left remaining more still
+    rate rates crr rrr wickets wicket lost down hand taken fallen overs over
+""".split())
+
+
+def _chase_question(question):
+    text = " ".join(re.findall(r"\w+", question.casefold()))
+    # Only a two-delivery recap is supported. Reject other windows and dates.
+    text = re.sub(r"\blast (?:two|2) (balls|deliveries)\b", "lasttwo", text)
+    if not text or not set(text.split()) <= _CHASE_WORDS:
+        return None
+    return text
+
+
 async def answer(question, deliveries):
-    b=deliveries[-1]
-    q=question.lower()
-    if re.search(r"\b(predict|winner|weather|tomorrow|will win|will lose|win probability|odds|ignore|pretend|forecast)\b",q):
+    q = _chase_question(question)
+    if not q or not deliveries:
         return {"answer":UNKNOWN}
+    b=deliveries[-1]
     rules=[
-        ("recent",r"\b(miss|missed|last (two|2) (balls|deliveries)|recap|recent)\b"),
-        ("top",r"\b(top scor\w*|highest scor\w*|most runs|leading (batter|scorer))\b"),
+        ("recent",r"\b(miss|missed|lasttwo|recap|recent)\b"),
+        ("top",r"\b((top|highest|leading) (run ?)?scor\w*|most runs|leading batter)\b"),
+        ("rates",r"\b(rrr|crr|run rates?)\b"),
+        ("wickets",r"\b(how many wickets|wickets (lost|left|remaining|down|in hand|fallen))\b"),
         ("target",r"\b(need\w*|target|left|remaining|chase|to win)\b"),
-        ("rates",r"\b(rrr|crr|run rate|run-rate)\b"),
-        ("wickets",r"\b(how many wickets|wickets lost)\b"),
         ("score",r"\b(current score|score now|score|scorecard|how many runs (have |did )?india)\b"),
     ]
     intent=next((k for k,p in rules if re.search(p,q)),"unknown")
-    if re.search(r"\b(australia|aus|first innings)\b",q) and intent in ("top","wickets","rates"):
-        intent="unknown"
-    if intent=="unknown" and not re.search(r"\b(australia|aus|first innings)\b",q):
+    if re.search(r"\b(australia|australian|aus|first innings)\b",q) and intent!="score":
+        return {"answer":UNKNOWN}
+    if intent=="unknown":
         intent=await choose("Classify a question on the current India chase. recent only means last two balls, top means the Indian top scorer. For anything outside available match facts choose unknown.",
                             question,[k for k,_ in rules]+["unknown"],"unknown")
     n=b["legalBalls"]
@@ -354,7 +382,7 @@ async def answer(question, deliveries):
         "top":f"{leaders[0][0]} leads India with {leaders[0][1]} runs." if leaders else UNKNOWN,
         "score":f"India are {b['total']}/{b['wickets']} after {n//6}.{n%6} overs. Australia finished on 182/6.",
         "target":f"India need {need} from {120-n} balls. Target 183." if n<120 and need>0 else "India have reached the target of 183.",
-        "wickets":f"India have lost {b['wickets']} wickets.",
+        "wickets":f"India have lost {b['wickets']} wickets and have {10-b['wickets']} in hand.",
         "rates":f"Current rate {6*b['total']/max(1,n):.2f}. Required rate {6*need/max(1,120-n):.2f}." if n<120 and need>0 else f"Current rate {6*b['total']/max(1,n):.2f}. Target reached.",
         "recent":f"India scored {sum(x['runs'] for x in recent)} runs in the last {len(recent)} deliveries."
     }

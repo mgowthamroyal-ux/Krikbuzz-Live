@@ -195,8 +195,11 @@ The entries below summarize development requests and the checks used to evaluate
 | Antigravity and its coding assistant | Helped apply local changes, run the server and tests, and troubleshoot commentary, text encoding and score updates. | Checked terminal results and browser output, including the Windows text rendering and match detail views. |
 | ChatGPT / Codex | Generated patches and tests for the SportScore feed, result filtering, selectable scorecards and recovery during provider outages. | Checked fixtures against start times and scores. Tested missing figures, duplicate fixtures, delayed responses and retention of the last matching card. |
 | ChatGPT / Codex | Drafted the architecture notes, setup template and reviewer steps. | Compared the documented routes, environment variables and database fields with the source. |
+| ChatGPT / Codex | Reproduced a question about yesterday returning the current score. Drafted the question checks and regression tests. | Tested unsupported dates, teams, time windows and current-match questions, including the two-ball recap. |
 
 ## Gemini AI Integration
+
+**Which match can I ask about?** The assistant uses the current India chase. Try “Who is the top scorer?”, “What did I miss?” or “How many runs does India need?”. The recap covers the last two deliveries. A vocabulary check rejects unsupported names, dates and other match contexts before keyword matching or model classification. This deliberately limits phrasing. If the app declines a valid question, try one of the suggested prompts.
 
 - **Non-blocking generation:** `advance()` persists and broadcasts each ball immediately before spawning `enrich(b)` in the background. Live scoreboard updates never wait on Gemini.
 - **Strict grounding validator:** `generate_commentary(b)` passes only factual ball fields (`batter`, `bowler`, `label`, `runs`, `extra`, `wicket`, `legal`, `total`, `wickets`). `validate_commentary()` checks single-sentence formatting, allowed player names, outcome consistency (`0/1/2/3/4/6`, `wide`, `no-ball`, `wicket`), numeric accuracy, and blocks invented shot directions, fielding positions, dismissal methods, or match statistics.
@@ -226,7 +229,7 @@ Run from the project root in PowerShell.
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-- A local run on Python 3.12 passed 29 tests. The 14 tests in `test_krikbuzz.py` exercise the demo, access controls, AI behavior and PWA. The 15 tests in `test_cricket_scores.py` cover the feed, scorecards, failure recovery and Windows UTF-8 handling. Mocked responses allow these tests to run without live provider credentials.
+- A local run on Python 3.12 passed 31 tests. The 16 tests in `test_krikbuzz.py` exercise the demo, access controls, AI behavior and PWA. The 15 tests in `test_cricket_scores.py` cover the feed, scorecards, failure recovery and Windows UTF-8 handling. Mocked responses allow these tests to run without live provider credentials.
 - **Known test-environment flake:** `starlette 1.11.2` + `Python 3.14` intermittently raises `concurrent.futures._base.CancelledError` inside `TestClient.websocket_connect.__exit__` during teardown on `test_live_and_ordered_replay` / `test_chat_and_questions` (after their assertions execute). Both tests passed individually in prior runs, and live Uvicorn WebSocket connections are unaffected.
 - **Syntax checks:** `node --check dist/app.js` (`0`), `node --check dist/sw.js` (`0`), `py_compile` on the Python modules (`0`).
 
@@ -244,6 +247,12 @@ Run from the project root in PowerShell.
 
 *(Loopback measurements reflect local machine performance; deployed internet latency depends on hosting region and client network.)*
 
+### Public WebSocket check on 25 December 2026
+
+An external test connected 50 read-only clients to the running Render demo. After all clients caught up, each received sequences 148 to 157 in order. For these 500 deliveries, the median observed delay was 103 ms and the maximum was 144 ms. Five clients disconnected for three balls, then recovered every missed ball in order before continuing live.
+
+This sample measured receipt time against the server's `createdAt` timestamp. Clock differences and network location can affect that measurement. It excludes startup and connection time. One initial health request returned HTTP 502 before the app recovered. Local SQLite data on this host can reset when the instance stops.
+
 ### Live Gemini verification
 
 - Single API connectivity test (`gemini-3.5-flash-lite`): HTTP `200`, response `"OK"`, `12` total tokens (`11` prompt + `1` completion).
@@ -256,9 +265,9 @@ Run from the project root in PowerShell.
 - `/sw.js`: `200` (`Service-Worker-Allowed: /`, `Cache-Control: no-cache`)
 - All `3` PWA icons and all `13 / 13` precached shell assets verified on disk and via HTTP `200`.
 
-### Pending manual browser checks
+### Browser verification
 
-Visual pixel rendering across `320px`, `360px`, `390px`, `430px`, `768px`, and desktop, microphone voice capture, desktop/mobile PWA install prompts, and an interactive DevTools Offline → Close → Reopen → Online walkthrough remain to be confirmed manually in a browser (and again on the deployed HTTPS URL).
+A local Chromium check opened the scorecard and Ask the Match at widths of 320, 390 and 1440 pixels. At 390 pixels, reopening offline restored the saved score of 162/4. Reconnecting restored two missed balls. Microphone recognition and install prompts still need checks on a supported device.
 
 ---
 

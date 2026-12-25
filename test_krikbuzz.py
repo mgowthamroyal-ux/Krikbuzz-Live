@@ -99,6 +99,33 @@ class TestMatch(unittest.TestCase):
         self.assertEqual(ask("Who will win?")["answer"],s.match_ai.UNKNOWN)
         self.assertEqual(ask("What is the stadium capacity?")["answer"],s.match_ai.UNKNOWN)
 
+    def test_ask_current_chase_only(self):
+        def ask(question):
+            response = self.client.post(self.base + "ask", json={"question":question})
+            self.assertEqual(response.status_code, 200)
+            return response.json()
+
+        self.assertIn("156/4", ask("What’s India's current score?")["answer"])
+        self.assertIn("leads India", ask("Who's the top scorer right now?")["answer"])
+        self.assertIn("27 from 16", ask("How many runs does India need?")["answer"])
+        self.assertIn("Required rate", ask("Required run-rate for this chase?")["answer"])
+        self.assertIn("6 in hand", ask("How many wickets are left?")["answer"])
+        for text in ("last 2 balls", "last two deliveries", "What did I miss?"):
+            self.assertEqual(ask(text)["refs"], [107,108])
+
+    def test_ask_refuses_other_matches_before_keyword_or_model(self):
+        # A model defaulting to 'score' cannot turn an unrelated question into a total.
+        with patch.object(s.match_ai, "choose", return_value="score") as choose:
+            for text in ("What was the score yesterday?", "What was the score last week?",
+                         "Who is Pakistan's top scorer?", "What is Arjun's score?",
+                         "Who was Australia's top scorer?", "Score after 8 overs?",
+                         "What was the score in the last 5 balls?", "What is the pitch report?",
+                         "Will India win?", "Who will score the most runs tomorrow?"):
+                with self.subTest(question=text):
+                    response = self.client.post(self.base + "ask", json={"question":text})
+                    self.assertEqual(response.json(), {"answer":s.match_ai.UNKNOWN})
+            choose.assert_not_called()
+
     def test_parallel_delivery(self):
         # Fifty connections to this local ASGI instance, without external network.
         async def fanout():
