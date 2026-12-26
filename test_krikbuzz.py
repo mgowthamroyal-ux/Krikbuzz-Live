@@ -100,6 +100,97 @@ class TestMatch(unittest.TestCase):
         self.assertEqual(ask("Who will win?")["answer"],s.match_ai.UNKNOWN)
         self.assertEqual(ask("What is the stadium capacity?")["answer"],s.match_ai.UNKNOWN)
 
+    def send_chat(self, text):
+        return self.client.post(self.base + "chat", headers=self.auth, json={"text": text})
+
+    def test_chat_greeting_reaches_another_viewer_without_ai(self):
+        with patch.object(s.match_ai, "ENABLED", True), patch.object(s.match_ai, "_post_chat") as api:
+            with self.client.websocket_connect("/ws?matchId=demo&since=108&ui=1") as viewer:
+                self.assertEqual(viewer.receive_json()["type"], "ready")
+                for greeting in ("helllo", "Hello 👋", "hi", "Hey everyone!", "Hello"):
+                    response = self.send_chat(greeting)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(viewer.receive_json(), response.json())
+                self.assertEqual(self.send_chat("hi").status_code, 429)
+            api.assert_not_called()
+
+    def test_chat_when_provider_is_rate_limited(self):
+        async def limited(*args, **kwargs):
+            return FakeResponse(429, None, headers={"Retry-After": "15"})
+
+        with patch.object(s.match_ai, "ENABLED", True), patch.object(
+            s.match_ai.httpx, "AsyncClient", make_fake_client(limited)
+        ):
+            with self.assertLogs(s.match_ai.__name__, "WARNING") as logs:
+                self.assertEqual(self.send_chat("Great match!").status_code, 200)
+            self.assertIn("429", logs.output[0])
+            self.assertNotIn("Great match!", logs.output[0])
+            self.assertTrue(s.match_ai.in_backoff())
+            self.assertEqual(self.send_chat("helllo").status_code, 200)
+            self.assertEqual(self.send_chat("Go India!").status_code, 200)
+            self.assertEqual(self.send_chat("hi you idiot").status_code, 422)
+            reply = self.send_chat("Great match! Extra text needs review.")
+            self.assertEqual(reply.status_code, 503)
+            self.assertIn("Try again", reply.json()["detail"])
+        stored = self.client.get(self.base + "chat").json()["messages"]
+        self.assertEqual([m["text"] for m in stored], ["Great match!", "helllo", "Go India!"])
+
+    def test_chat_timeout_invalid_reply_and_recovery(self):
+        async def timeout(*args, **kwargs):
+            raise httpx.ReadTimeout("simulated timeout")
+
+        async def invalid(*args, **kwargs):
+            return FakeResponse(200, "no clear verdict")
+
+        async def healthy(*args, **kwargs):
+            return FakeResponse(200, "allow")
+
+        with patch.object(s.match_ai, "ENABLED", True):
+            for handler in (timeout, invalid):
+                s.match_ai.reset_backoff()
+                with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(handler)):
+                    self.assertEqual(self.send_chat("How many runs?").status_code, 503)
+                    self.assertTrue(s.match_ai.in_backoff("chat"))
+                    self.assertFalse(s.match_ai.in_backoff())
+                    self.assertEqual(self.send_chat("Nice shot!").status_code, 200)
+            with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(healthy)), patch.object(
+                s.match_ai, "time"
+            ) as clock:
+                clock.monotonic.return_value = time.monotonic() + 65
+                self.assertEqual(self.send_chat("How many runs?").status_code, 200)
+                self.assertFalse(s.match_ai.in_backoff("chat"))
+
+    def test_chat_still_checks_messages_after_commentary_failure(self):
+        calls = []
+        async def provider(url, headers, json):
+            task = json["messages"][0]["content"]
+            calls.append(task)
+            if "Moderate a cricket chat" in task:
+                return FakeResponse(200, "allow")
+            return FakeResponse(500, None)
+
+        with patch.object(s.match_ai, "ENABLED", True), patch.object(
+            s.match_ai.httpx, "AsyncClient", make_fake_client(provider)
+        ):
+            self.assertIsNone(self.client.portal.call(s.match_ai.generate_commentary, s.live))
+            self.assertTrue(s.match_ai.in_backoff())
+            self.assertEqual(self.send_chat("Can India chase this?").status_code, 200)
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(s.match_ai.in_backoff())
+
+    def test_chat_never_overrides_a_block_or_approves_by_prefix(self):
+        with patch.object(s.match_ai, "ENABLED", True), patch.object(
+            s.match_ai, "choose_validated", return_value="block"
+        ) as review:
+            self.assertEqual(self.send_chat("Great match!").status_code, 422)
+            self.assertEqual(self.send_chat("hello you meanie").status_code, 422)
+            self.assertEqual(review.await_count, 2)
+            review.return_value = None
+            self.assertEqual(self.send_chat("hello\nmore words").status_code, 503)
+            self.assertEqual(self.send_chat("Great match! you idiot").status_code, 422)
+            self.assertEqual(self.send_chat("  ").status_code, 422)
+        self.assertEqual(self.client.get(self.base + "chat").json()["messages"], [])
+
     def test_ask_current_chase_only(self):
         def ask(question):
             response = self.client.post(self.base + "ask", json={"question":question})

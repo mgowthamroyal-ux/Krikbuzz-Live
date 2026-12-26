@@ -401,8 +401,14 @@ async def messages():
 async def send(data:Message,who=Depends(user)):
     check_rate(("chat",who['id']),5,10)
     text=data.text.strip()
-    if not text or await match_ai.abusive(text):
-        raise HTTPException(422,"Please keep fan chat respectful.")
+    if not text:
+        raise HTTPException(422, "Enter a message.")
+    try:
+        blocked = await match_ai.abusive(text)
+    except match_ai.ModerationUnavailable:
+        raise HTTPException(503, "Chat check unavailable. Try again shortly or send a short cheer like ‘Great match!’") from None
+    if blocked:
+        raise HTTPException(422, "Please keep fan chat respectful.")
     async with db.transaction() as tx:
         row = await tx.one("INSERT INTO chat(uid,text,created) VALUES(?,?,?) RETURNING id", (who["id"],text,time.time()))
         index = row["id"]

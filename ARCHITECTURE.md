@@ -65,7 +65,7 @@ The browser stores the app shell in Cache Storage and a demo snapshot in Indexed
 | --- | --- | --- |
 | One worker with one clock and a queue per connection | Every fan follows the same ordered stream. A full queue disconnects the slow client so others can continue. | Multiple workers would run competing clocks. Scaling needs a single event producer, a shared database and shared event delivery. |
 | External PostgreSQL or local SQLite | A remote database survives replacement of the app server. SQLite keeps local setup simple. Both support ordered replay. | PostgreSQL adds network latency and requires a reachable database. SQLite needs a persistent disk for hosting. Monitor storage as history grows. |
-| Optional model calls | Delivery updates continue during provider delays. Server code calculates the match statistics. | Invalid commentary leaves the fixture text in place. When AI moderation is enabled and cannot classify a message, the server rejects it. |
+| Optional model calls | Delivery updates continue during provider delays. Server code calculates the match statistics. | Invalid commentary leaves the fixture text in place. Chat accepts simple greetings locally. When configured AI review is unavailable, only a small set of approved cheers can also pass. Other messages wait for a manual retry and stay out of the database and WebSocket stream. |
 | Poll real scores only while the panel is visible | The server shares a short cache across viewers. Player details load only for a selected match. | Scores can lag and some matches lack player figures. Stale data is labelled. A direct retry contacts SportScore from the browser. |
 
 For setup, test access, routes and the AI usage log, see the [README](README.md).
