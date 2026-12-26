@@ -3,6 +3,7 @@ import asyncio
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
+from anyio import CancelScope
 import hashlib, json, os, re, secrets, time, logging
 from storage import Database
 from typing import Literal
@@ -129,24 +130,41 @@ async def save_narration(cache_key, b, choice, text):
         )
     return True
 
-async def _fetch_narration(cache_key, b):
+async def _fetch_over(group, b):
+    """Fill only the commentary cache. Each live tick publishes its own delivery."""
     try:
-        choice, line, validated = await match_ai.narration_choice(b)
-        if validated:
-            await save_narration(cache_key, b, choice, line)
-        return line
+        # This demo repeats a known fixture. Include extras and skip any rows
+        # already cached by an earlier version or an incomplete model reply.
+        candidates = {delivery_cache_key(row): dict(row, position=pos)
+                      for pos, row in enumerate(FIXTURE) if row["over"] == b["over"]}
+        candidates[delivery_cache_key(b)] = b
+        placeholders = ",".join("?" for _ in candidates)
+        rows = await db.all(
+            f"SELECT cache_key,text FROM commentary_cache WHERE choice=? AND cache_key IN ({placeholders})",
+            (match_ai.CACHE_MODE, *candidates))
+        lines = {row["cache_key"]: row["text"] for row in rows
+                 if match_ai.validate_commentary(row["text"], candidates[row["cache_key"]])}
+        missing = [(key, ball) for key, ball in candidates.items() if key not in lines]
+        if missing:
+            generated = await match_ai.generate_lines([ball for _, ball in missing])
+            for index, line in generated.items():
+                key, ball = missing[index]
+                if await save_narration(key, ball, match_ai.CACHE_MODE, line):
+                    lines[key] = line
+        return lines
     finally:
-        inflight_narration.pop(cache_key, None)
+        inflight_narration.pop(group, None)
 
-async def enrich(b):
+async def enrich(b, *, generate=True):
     cache_key = delivery_cache_key(b)
     line = await cached_narration(cache_key, b)
-    if line is None:
-        task = inflight_narration.get(cache_key)
+    if line is None and generate and not match_ai.in_backoff():
+        group = (match_ai.MODEL, b["over"])
+        task = inflight_narration.get(group)
         if task is None:
-            task = asyncio.create_task(_fetch_narration(cache_key, b))
-            inflight_narration[cache_key] = task
-        line = await asyncio.shield(task)
+            task = asyncio.create_task(_fetch_over(group, b))
+            inflight_narration[group] = task
+        line = (await asyncio.shield(task)).get(cache_key)
     if line and line != b["commentary"]:
         updated = dict(b, commentary=line)
         if b is live or b.get("seq") == live.get("seq"):
@@ -180,7 +198,8 @@ async def advance():
         if complete:
             publish({"type":"standings", "leaderboard":board, "scored":awarded})
         if match_ai.ENABLED:
-            spawn(enrich(b))
+            # Keep cached commentary on replay without spending quota on an empty room.
+            spawn(enrich(b, generate=bool(subscribers)))
         return b
 
 async def clock():
@@ -216,6 +235,7 @@ async def lifespan(app):
     tick_lock = asyncio.Lock()
     try:
         await db.open()
+        match_ai.reserve_request = db.reserve_ai_request
         live = await restore_match()
         log.info("Match storage ready (%s)", "PostgreSQL" if db.pool else "SQLite")
         spawn(clock())
@@ -227,6 +247,7 @@ async def lifespan(app):
         await asyncio.gather(*pending,return_exceptions=True)
         inflight_narration.clear()
         subscribers.clear()
+        match_ai.reserve_request = None
         await db.close()
 
 app=FastAPI(title="Krikbuzz Live",lifespan=lifespan)
@@ -456,7 +477,10 @@ async def stream(ws:WebSocket,matchId:str,since:int=0,ui:int=0):
         subscribers.pop(ws,None)
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks,return_exceptions=True)
+        # The host may cancel the connection while the two workers are exiting.
+        # Finish draining them before the outer cancellation resumes.
+        with CancelScope(shield=True):
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 if __name__=="__main__":
     import uvicorn

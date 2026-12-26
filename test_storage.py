@@ -1,5 +1,7 @@
 """Run the restart contract against an isolated database, never a configured deployment."""
 import secrets
+import asyncio
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,6 +22,28 @@ class TestStorage(unittest.TestCase):
         self.enterContext(patch.object(s, "INTERVAL", 3600))
         self.enterContext(patch.object(s.match_ai, "ENABLED", False))
         s.limits.clear()
+
+    def test_request_budget_survives_restart_and_expires(self):
+        # A fixed clock avoids waiting a day or changing the system clock.
+        now = time.time()
+        async def fill():
+            async with s.db.transaction() as tx:
+                await tx.many("INSERT INTO ai_requests(created,scope) VALUES(?,?)",
+                              [(now - 300, "match")] * 59 + [(now - 300, "chat")] * 419)
+            outcomes = await asyncio.gather(*(s.db.reserve_ai_request("match") for _ in range(10)))
+            self.assertEqual(sum(outcomes), 1)
+        with patch("storage.time") as clock:
+            clock.time.return_value = now
+            with TestClient(s.app) as client:
+                client.portal.call(fill)
+            with TestClient(s.app) as client:
+                reserve = s.db.reserve_ai_request
+                self.assertFalse(client.portal.call(reserve, "match"))
+                self.assertTrue(client.portal.call(reserve, "chat"))
+                self.assertFalse(client.portal.call(reserve, "chat"))
+                clock.time.return_value += 86401
+                self.assertTrue(client.portal.call(reserve, "match"))
+                self.assertEqual(len(client.portal.call(s.db.all, "SELECT * FROM ai_requests")), 1)
 
     def test_restart_preserves_match_and_fan(self):
         base = "/api/matches/demo/"

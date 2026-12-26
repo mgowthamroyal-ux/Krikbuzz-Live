@@ -1,5 +1,6 @@
 """Matched SQLite (local) and async PostgreSQL (hosted) storage."""
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 
 # These fragments are constants. All application data goes through bind parameters.
@@ -21,6 +22,8 @@ def schema(postgres):
           bucket TEXT, points INTEGER, runs INTEGER, PRIMARY KEY(uid,cycle,innings,over))""",
         f"""CREATE TABLE IF NOT EXISTS chat(
           id {identity} PRIMARY KEY, uid INTEGER REFERENCES users(id), text TEXT, created DOUBLE PRECISION)""",
+        """CREATE TABLE IF NOT EXISTS ai_requests(
+          created DOUBLE PRECISION NOT NULL, scope TEXT NOT NULL)""",
         """CREATE TABLE IF NOT EXISTS commentary_cache(
           cache_key TEXT PRIMARY KEY, position INTEGER, model TEXT, choice TEXT,
           text TEXT, created DOUBLE PRECISION)""",
@@ -105,6 +108,31 @@ class Database:
                     # Serialize picks, ticks and seeding, even during a rolling deployment.
                     await conn.execute("SELECT pg_advisory_xact_lock(27537, 1)")
                 yield Queries(conn, True)
+
+    async def reserve_ai_request(self, scope):
+        """Charge attempts before HTTP. Keep a rolling window across app restarts."""
+        # Keep at least five calls per minute and 330 per day available for chat
+        # when both background commentary (match) and question classification are busy.
+        total_minute, total_day = 14, 480
+        caps = {"match": (5, 60), "question": (4, 90), "chat": (total_minute, total_day)}
+        per_minute, per_day = caps[scope]
+        async with self.transaction() as tx:
+            if self.pool:
+                # Separate from the match lock. A rolling deploy can overlap workers.
+                await tx.execute("SELECT pg_advisory_xact_lock(27537, 2)")
+            now = time.time()
+            await tx.execute("DELETE FROM ai_requests WHERE created<=?", (now - 86400,))
+            counts = await tx.one(
+                """SELECT COUNT(*) AS total,
+                          COUNT(CASE WHEN created>? THEN 1 END) AS recent,
+                          COUNT(CASE WHEN scope=? THEN 1 END) AS scoped,
+                          COUNT(CASE WHEN scope=? AND created>? THEN 1 END) AS scoped_recent
+                   FROM ai_requests""", (now - 60, scope, scope, now - 60))
+            if (counts["total"] >= total_day or counts["recent"] >= total_minute or
+                    counts["scoped"] >= per_day or counts["scoped_recent"] >= per_minute):
+                return False
+            await tx.execute("INSERT INTO ai_requests(created,scope) VALUES(?,?)", (now, scope))
+        return True
 
     @asynccontextmanager
     async def reader(self):

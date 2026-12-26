@@ -34,7 +34,7 @@ flowchart TD
 1. On startup, the server restores the latest stored delivery. A new database starts with the first 104 legal balls and their extras, so the chase opens at 17.2 overs. The clock advances through the remaining fixture, then begins a new cycle. An admin can also advance one delivery.
 2. A fan chooses a run range for the next over. The server checks the role, innings and over. The database rejects a second pick by that fan for the same over in the same cycle.
 3. The server writes each delivery with a new sequence number. On the sixth legal ball it totals the over, including extras, and settles predictions in the same transaction. A correct range earns 10 points, an adjacent range earns 3 and any other pick earns 0.
-4. After commit, the server broadcasts the delivery and, at over end, updated standings. If AI is configured, a background task checks the commentary cache or requests a sentence. A validated update carries the original sequence number, so a slow reply can update the correct ball.
+4. After commit, the server broadcasts the delivery and, at over end, updated standings. If AI is configured, a background task checks the commentary cache. When fans are connected, a cache miss can request independent lines for the uncached deliveries in the same demo over. Future lines stay in the cache until their deliveries go live. A validated update carries the original sequence number, so a slow reply can update the correct ball.
 
 ## Reconnecting after a missed ball
 
@@ -56,6 +56,9 @@ A cycle identifies one run through the demo fixture. Sequence numbers increase a
 | `predictions` | `(uid, cycle, innings, over)` | `uid` references the fan. The chosen bucket is saved first. Runs and awarded points are filled in at settlement. |
 | `chat` | `id` | `uid` references the author. Each row stores the message and creation time. The UI loads the latest 100 messages. |
 | `commentary_cache` | `cache_key` | The key combines generation mode, model and delivery facts. A validated sentence can be reused when the same fixture repeats. |
+| `ai_requests` | Rolling list of attempts | Each entry holds only the attempt time and purpose. Reservations count toward shared and feature limits. The next reservation drops entries older than 24 hours. |
+
+A short transaction reserves a slot before each provider request. PostgreSQL uses a separate advisory lock so concurrent requests and overlapping deployments share one budget. In SQLite the initial cleanup takes the write lock. The transaction ends before the HTTP call. The limits leave room for moderation while the clock fills the cache. The app cannot see requests to the same provider project from elsewhere.
 
 The browser stores the app shell in Cache Storage and a demo snapshot in IndexedDB. The sign-in session is separate in local storage. Score lists and player figures for real matches use short-lived memory caches and require network access for fresh data.
 
@@ -65,7 +68,7 @@ The browser stores the app shell in Cache Storage and a demo snapshot in Indexed
 | --- | --- | --- |
 | One worker with one clock and a queue per connection | Every fan follows the same ordered stream. A full queue disconnects the slow client so others can continue. | Multiple workers would run competing clocks. Scaling needs a single event producer, a shared database and shared event delivery. |
 | External PostgreSQL or local SQLite | A remote database survives replacement of the app server. SQLite keeps local setup simple. Both support ordered replay. | PostgreSQL adds network latency and requires a reachable database. SQLite needs a persistent disk for hosting. Monitor storage as history grows. |
-| Optional model calls | Delivery updates continue during provider delays. Server code calculates the match statistics. | Invalid commentary leaves the fixture text in place. Chat accepts simple greetings locally. When configured AI review is unavailable, only a small set of approved cheers can also pass. Other messages wait for a manual retry and stay out of the database and WebSocket stream. |
+| Optional model calls | Delivery updates continue during provider delays. Server code calculates the match statistics. | Invalid commentary leaves the fixture text in place. Chat accepts simple greetings locally. When configured AI review is unavailable, only a small set of approved cheers and fixed-form cricket questions can also pass. Other messages wait for a manual retry and stay out of the database and WebSocket stream. |
 | Poll real scores only while the panel is visible | The server shares a short cache across viewers. Player details load only for a selected match. | Scores can lag and some matches lack player figures. Stale data is labelled. A direct retry contacts SportScore from the browser. |
 
 For setup, test access, routes and the AI usage log, see the [README](README.md).

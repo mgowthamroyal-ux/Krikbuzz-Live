@@ -21,7 +21,7 @@ There are no pre-created accounts or shared passwords. Public registration alway
 | Accounts and roles | Implemented. The server checks fan and admin permissions. |
 | Match and WebSocket replay | Implemented for the demo chase. A new delivery arrives every 2.8 seconds while the server runs. Reconnecting viewers can catch up from their last sequence. |
 | Predictions and leaderboard | Implemented for the demo. One pick per fan per over. During over 20, wait for the next chase to make a pick. |
-| Fan chat | Implemented with rate limits and local filtering. Simple greetings work locally. During AI outages, the server accepts a limited set of cricket cheers and asks fans to retry messages that still need review. |
+| Fan chat | Implemented with rate limits and local filtering. Simple greetings work locally. During AI outages, fans can still send a limited set of cricket cheers and questions. The server asks them to retry messages that need review. |
 | Commentary and questions | Implemented. With an AI provider configured, Gemini can generate commentary and classify questions. The server calculates match statistics. Local fallbacks work without a key. |
 | Real scores | Implemented as a read-only view. Tap a live or completed match for details. Some fixtures lack player figures, and the provider can delay or limit requests. |
 | Mobile, voice and offline access | Responsive UI and offline demo snapshot implemented. Voice input and installation depend on browser support. The last saved demo scorecard remains readable offline after a successful online visit. |
@@ -199,17 +199,21 @@ The entries below summarize development requests and the checks used to evaluate
 | ChatGPT / Codex | Reproduced a question about yesterday returning the current score. Drafted the question checks and regression tests. | Tested unsupported dates, teams, time windows and current-match questions, including the two-ball recap. |
 | ChatGPT / Codex | Added optional PostgreSQL storage, adapted the admin script and wrote a restart test. | Tested with temporary SQLite and local PostgreSQL databases. Checked session recovery, chat, ordered deliveries, rollback and scoring after a retry. |
 | ChatGPT / Codex | Investigated greetings rejected during AI failures and updated chat moderation. | Simulated provider limits, timeouts and invalid responses. Checked delivery in two local browser sessions and verified that blocked messages stayed out of chat. |
+| ChatGPT / Codex | Reproduced a WebSocket cleanup race and protected the final wait for the send and receive tasks. | Added a regression test that failed before the fix. Checked repeated disconnects and verified that the host can still cancel the connection. |
+| ChatGPT / Codex | Investigated provider rate limits, grouped commentary by over and added a persistent request budget. | Used a simulated provider to check both demo loops, partial replies, the chat fallback, and recovery after a rate limit. Tested database restarts with SQLite and local PostgreSQL. |
 
 ## Gemini AI Integration
 
 **Which match can I ask about?** The assistant uses the current India chase. Try “Who is the top scorer?”, “What did I miss?” or “How many runs does India need?”. The recap covers the last two deliveries. A vocabulary check rejects unsupported names, dates and other match contexts before keyword matching or model classification. This deliberately limits phrasing. If the app declines a valid question, try one of the suggested prompts.
 
-- **Non-blocking generation:** `advance()` persists and broadcasts each ball immediately before spawning `enrich(b)` in the background. Live scoreboard updates never wait on Gemini.
-- **Strict grounding validator:** `generate_commentary(b)` passes only factual ball fields (`batter`, `bowler`, `label`, `runs`, `extra`, `wicket`, `legal`, `total`, `wickets`). `validate_commentary()` checks single-sentence formatting, allowed player names, outcome consistency (`0/1/2/3/4/6`, `wide`, `no-ball`, `wicket`), numeric accuracy, and blocks invented shot directions, fielding positions, dismissal methods, or match statistics.
-- **Caching & deduplication:** Validated sentences are cached in `commentary_cache` under `choice='generated_v1'` keyed by model + delivery facts (excluding legacy template-selection entries). Concurrent requests for identical deliveries share one in-flight task via `inflight_narration`.
-- **Rate limits & fallback:** HTTP `429` (honouring numeric `Retry-After`), HTTP `5xx`, and timeouts trigger exponential backoff (`2 s` to `60 s`) and fall back accurately to fixture commentary.
-- **Ask the Match & moderation:** *Ask the Match* handles common intents locally and uses Gemini to classify unmatched questions. The server computes the numbers. Chat checks blocked words first and accepts simple whole-message greetings locally. With Gemini configured, other messages go to the model for review. An explicit block is always enforced. If review is unavailable, only whole phrases matching a short list of cheers such as “Great match!” and “Go India!” can still pass. Appending arbitrary text requires review.
-- Chat and commentary retry separately after timeouts. A provider rate limit pauses requests across features using the same credentials. Check the server logs for `AI chat` or `AI match` warnings. The warnings omit message contents and credentials.
+The match clock saves and broadcasts each ball before doing any AI work. The scoreboard keeps moving during slow responses or outages.
+
+- **Commentary.** The demo repeats a fixed 20-over fixture. With a viewer connected, a cache miss lets `generate_lines()` request one sentence per uncached delivery in that over, including extras. The model receives only fixture facts. Each reply must match its own delivery ID and pass `validate_commentary()` before reuse. Missing or invalid lines leave the fixture text in place. A later miss can retry incomplete coverage.
+- **Replay.** Concurrent calls for the same over share one task. `commentary_cache` stores validated sentences under `generated_v1` using model and delivery facts. The server publishes each line only for a ball that has already gone live. With no viewers, the clock can reuse saved lines without requesting new ones.
+- **Request limits.** Across this database the server allows 14 model attempts per rolling minute and 480 per rolling 24 hours. Within those totals, commentary can use at most 5 and 60, respectively. Question classification can use 4 and 90. Chat can use any remaining slots. Failed requests count. These limits cannot account for earlier usage outside this database or requests from other apps.
+- **Provider errors.** An HTTP 429 pauses all model calls for at least a minute. The server respects numeric `Retry-After` values up to a day. Automatic commentary waits longer after repeated rate limits. Timeouts and server errors trigger separate backoff by feature. Logs omit keys and message contents.
+- **Questions.** Common questions use local rules. Gemini can classify other supported phrasing. The server calculates the answer from stored balls.
+- **Chat moderation.** The server blocks known abusive words and accepts simple greetings locally. For other messages it asks the configured model and always respects a block. If review fails or runs out of budget, only complete phrases from a narrow set of cheers and cricket questions can pass, including “Great match!” and “Can India win this match?” Adding free text requires review. Chat messages go to other fans. Use **Ask the match** for answers about recorded play.
 
 ---
 
@@ -233,8 +237,8 @@ Run from the project root in PowerShell.
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-- A local run on Python 3.12 passed 37 tests. The restart test in `test_storage.py` checks the saved match and fan data across two restarts. The 21 tests in `test_krikbuzz.py` exercise the demo, access controls, AI behavior, chat recovery and PWA. The 15 tests in `test_cricket_scores.py` cover the feed, scorecards, failure recovery and Windows UTF-8 handling. Mocked responses allow these tests to run without live provider credentials.
-- **Known test-environment flake:** `starlette 1.11.2` + `Python 3.14` intermittently raises `concurrent.futures._base.CancelledError` inside `TestClient.websocket_connect.__exit__` during teardown on `test_live_and_ordered_replay` / `test_chat_and_questions` (after their assertions execute). Both tests passed individually in prior runs, and live Uvicorn WebSocket connections are unaffected.
+- Local runs on Python 3.12 and 3.14 passed 46 tests. The two tests in `test_storage.py` check match data, fan data and the request budget across restarts. The 29 tests in `test_krikbuzz.py` exercise the demo, access controls, AI behavior, chat recovery and PWA. The 15 tests in `test_cricket_scores.py` cover the feed, scorecards, failure recovery and Windows UTF-8 handling. Mocked responses allow these tests to run without live provider credentials.
+- **WebSocket disconnects.** On Linux with Python 3.14.10 and Starlette 1.11.2, a local stress run reproduced 96 cancellation errors in 1,000 test connections before the fix. After the change, all 2,000 connections closed cleanly. The test client replayed two deliveries per connection and received a chat event on alternate connections. The new regression test forces host cancellation during cleanup.
 - **Syntax checks:** `node --check dist/app.js` (`0`), `node --check dist/sw.js` (`0`), `py_compile` on the Python modules (`0`).
 
 ### PostgreSQL checks on a temporary local server
@@ -263,7 +267,11 @@ An external test connected 50 read-only clients to the running Render demo. Afte
 
 This sample measured receipt time against the server's `createdAt` timestamp. Clock differences and network location can affect that measurement. It excludes startup and connection time. One initial health request returned HTTP 502 before the app recovered. Local SQLite data on this host can reset when the instance stops.
 
-### Live Gemini verification
+### Commentary and chat checks with a simulated provider
+
+With a valid response for every row, the first 124 deliveries needed 20 model calls. The next loop used the cache and made zero additional calls. Real responses can be incomplete. A two-window local browser test during a simulated 429 delivered a cricket question, blocked abuse and kept an unreviewed message out of chat. To check live moderation after deployment, send a normal free-form cricket message outside the fallback phrases and verify it in a second window.
+
+### Earlier live Gemini verification (before grouping commentary by over)
 
 - Single API connectivity test (`gemini-3.5-flash-lite`): HTTP `200`, response `"OK"`, `12` total tokens (`11` prompt + `1` completion).
 - Live match observation (`5` consecutive deliveries, `seq 4877–4881`): `5 / 5` freshly generated by Gemini, passed `validate_commentary()`, pushed asynchronously via WebSocket, and cached under `generated_v1` (with `105` legacy template rows excluded). Zero invented statistics.

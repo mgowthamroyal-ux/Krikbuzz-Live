@@ -135,6 +135,20 @@ class TestMatch(unittest.TestCase):
         stored = self.client.get(self.base + "chat").json()["messages"]
         self.assertEqual([m["text"] for m in stored], ["Great match!", "helllo", "Go India!"])
 
+    def test_sports_questions_during_outage_require_a_full_match(self):
+        question = "Can India win this match?"
+        with patch.object(s.match_ai, "ENABLED", True), patch.object(
+            s.match_ai, "choose_validated", return_value=None
+        ) as review:
+            self.assertEqual(self.send_chat(question).status_code, 200)
+            self.assertEqual(self.send_chat("Who is the top scorer?").status_code, 200)
+            self.assertEqual(self.send_chat(question + " extra text").status_code, 503)
+            self.assertEqual(self.send_chat(question + " idiot").status_code, 422)
+            review.return_value = "block"
+            self.assertEqual(self.send_chat(question).status_code, 422)
+        stored = self.client.get(self.base + "chat").json()["messages"]
+        self.assertEqual([m["text"] for m in stored], [question, "Who is the top scorer?"])
+
     def test_chat_timeout_invalid_reply_and_recovery(self):
         async def timeout(*args, **kwargs):
             raise httpx.ReadTimeout("simulated timeout")
@@ -218,6 +232,39 @@ class TestMatch(unittest.TestCase):
                     self.assertEqual(response.json(), {"answer":s.match_ai.UNKNOWN})
             choose.assert_not_called()
 
+    def test_websocket_disconnect_during_host_cancellation(self):
+        from anyio import CancelScope
+        from starlette.websockets import WebSocket
+
+        async def disconnect():
+            incoming = asyncio.Queue()
+            incoming.put_nowait({"type": "websocket.connect"})
+            drained = asyncio.Event()
+
+            async def send(message):
+                if message["type"] != "websocket.send":
+                    return
+                # Disconnect during the ready frame. Cancel the host just as
+                # the sender starts its own asynchronous cleanup.
+                incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    host.cancel()
+                    await asyncio.sleep(0)
+                    drained.set()
+
+            ws = WebSocket({"type": "websocket", "path": "/ws", "headers": []}, incoming.get, send)
+            async with asyncio.timeout(3):
+                with CancelScope() as host:
+                    await s.stream(ws, "demo", since=s.live["seq"], ui=1)
+                    await asyncio.sleep(0)  # Outer cancellation must still take effect.
+            self.assertTrue(host.cancelled_caught)
+            self.assertTrue(drained.is_set())
+            self.assertNotIn(ws, s.subscribers)
+
+        self.client.portal.call(disconnect)
+
     def test_parallel_delivery(self):
         # Fifty connections to this local ASGI instance, without external network.
         async def fanout():
@@ -275,6 +322,20 @@ def make_fake_client(handler):
             return await handler(*args, **kwargs)
     return FakeAsyncClient
 
+def commentary_reply(payload):
+    """Mock a provider response with one grounded sentence per supplied row."""
+    lines = {}
+    for key, facts in json.loads(payload["messages"][1]["content"]).items():
+        bowler, batter = facts["bowler"], facts["batter"]
+        if facts["extra"]:
+            lines[key] = f"{bowler} bowls a {facts['extra']} to {batter}."
+        elif facts["wicket"]:
+            lines[key] = f"Wicket for {bowler} as {batter} departs."
+        else:
+            outcome = {0: "a dot ball", 1: "a single", 2: "two runs", 4: "a four", 6: "a six"}
+            lines[key] = f"{batter} gets {outcome[facts['runs']]} off {bowler}."
+    return FakeResponse(200, json.dumps(lines))
+
 class TestGeminiOptimization(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(s, "DATABASE_URL", ""))
@@ -299,6 +360,123 @@ class TestGeminiOptimization(unittest.TestCase):
         s.inflight_narration.clear()
         self.temp.cleanup()
 
+    def test_idle_clock_spends_nothing_then_fills_one_over_without_spoilers(self):
+        requests = []
+        async def provider(*args, **kwargs):
+            requests.append(kwargs["json"])
+            return commentary_reply(requests[-1])
+
+        async def tick():
+            before = set(s.jobs)
+            ball = await s.advance()
+            await asyncio.gather(*(s.jobs - before))
+            return ball
+
+        async def run():
+            with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(provider)):
+                await tick()
+                self.assertEqual(requests, [])
+                queue = asyncio.Queue()
+                s.subscribers[object()] = (queue, 1)
+                first = await tick()
+                self.assertEqual(len(requests), 1)
+                self.assertEqual((await s.history())[-1]["seq"], first["seq"])
+                for kind in ("ball", "commentary"):
+                    message = json.loads(queue.get_nowait())
+                    self.assertEqual((message["type"], message["seq"]), (kind, first["seq"]))
+                self.assertTrue(queue.empty())
+                second = await tick()
+                self.assertEqual(len(requests), 1)
+                self.assertTrue(s.match_ai.validate_commentary(second["commentary"], second))
+                self.assertEqual(len(await s.db.all("SELECT * FROM commentary_cache")), 6)
+        self.client.portal.call(run)
+
+    def test_demo_loop_uses_twenty_valid_batches_then_only_cache(self):
+        calls = []
+        async def provider(*args, **kwargs):
+            calls.append(kwargs["json"])
+            return commentary_reply(calls[-1])
+
+        async def run():
+            with patch("storage.time") as clock, patch.object(
+                s.match_ai.httpx, "AsyncClient", make_fake_client(provider)
+            ):
+                clock.time.return_value = time.time()
+                for cycle in (1, 2):
+                    for pos in range(len(s.FIXTURE)):
+                        ball = s.event(pos, cycle, (cycle - 1) * len(s.FIXTURE) + pos + 1)
+                        await s.enrich(ball)
+                        clock.time.return_value += 2.8
+                    self.assertEqual(len(calls), 20)
+                    cached = await s.db.all("SELECT position,text FROM commentary_cache")
+                    self.assertEqual(len(cached), 124)
+                    for row in cached:
+                        self.assertTrue(s.match_ai.validate_commentary(row["text"], s.FIXTURE[row["position"]]))
+        self.client.portal.call(run)
+
+    def test_partial_batch_validates_independently_and_skips_cache_hits(self):
+        requested = []
+        async def provider(*args, **kwargs):
+            payload = kwargs["json"]
+            requested.append(json.loads(payload["messages"][1]["content"]))
+            if len(requested) == 1:
+                return FakeResponse(200, json.dumps({
+                    "0": "Arjun takes a single.", "1": "Vihaan takes a single.", "2": None,
+                    "999": "This row was never requested."}))
+            return commentary_reply(payload)
+
+        async def run():
+            with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(provider)):
+                await s.enrich(s.event(0, 1, 1))
+                self.assertEqual(len(await s.db.all("SELECT * FROM commentary_cache")), 1)
+                await s.enrich(s.event(1, 2, 125))
+            self.assertEqual([len(r) for r in requested], [6, 5])
+            self.assertEqual(requested[1]["0"]["label"], "0.2")
+            self.assertEqual(len(await s.db.all("SELECT * FROM commentary_cache")), 6)
+        self.client.portal.call(run)
+
+    def test_malformed_batch_keeps_fixture_commentary(self):
+        async def run():
+            for content in ("oops", "[]", '{"0":', '{"0": 4}'):
+                with patch.object(s.match_ai, "_post_chat", return_value=content):
+                    self.assertEqual(await s.match_ai.generate_lines(s.FIXTURE[:6]), {})
+        self.client.portal.call(run)
+
+    def test_provider_cooldown_then_chat_recovers_before_commentary(self):
+        with patch.object(s.match_ai, "time") as clock:
+            clock.monotonic.return_value = 100
+            s.match_ai._record_failure("90", scope="match", rate_limited=True)
+            clock.monotonic.return_value = 175
+            self.assertTrue(s.match_ai.in_backoff("chat"))
+            clock.monotonic.return_value = 191
+            self.assertFalse(s.match_ai.in_backoff("chat"))
+            self.assertTrue(s.match_ai.in_backoff("match"))
+            clock.monotonic.return_value = 221
+            self.assertFalse(s.match_ai.in_backoff("match"))
+            s.match_ai._record_failure(scope="match", rate_limited=True)
+            clock.monotonic.return_value = 400
+            self.assertFalse(s.match_ai.in_backoff("chat"))
+            self.assertTrue(s.match_ai.in_backoff("match"))
+
+    def test_budget_keeps_room_for_moderation_and_caps_total(self):
+        calls = []
+        async def provider(*args, **kwargs):
+            calls.append(1)
+            return FakeResponse(200, "allow")
+
+        async def run():
+            with patch.object(s.match_ai.httpx, "AsyncClient", make_fake_client(provider)):
+                for scope, maximum in (("match", 5), ("question", 4), ("chat", 5)):
+                    results = await asyncio.gather(*(
+                        s.match_ai._post_chat([], scope=scope) for _ in range(15)))
+                    self.assertEqual(results.count("allow"), maximum)
+                self.assertEqual(len(calls), 14)
+                self.assertFalse(s.match_ai.in_backoff("chat"))
+                with self.assertRaises(s.match_ai.ModerationUnavailable):
+                    await s.match_ai.abusive("A message needing review")
+                self.assertTrue(await s.match_ai.abusive("idiot"))
+        self.client.portal.call(run)
+
     def test_commentary_cache_reused_across_cycles(self):
         calls = 0
         ball_c1 = s.event(0, cycle=1, seq=900)
@@ -308,7 +486,7 @@ class TestGeminiOptimization(unittest.TestCase):
         async def handler(*args, **kwargs):
             nonlocal calls
             calls += 1
-            return FakeResponse(200, generated)
+            return FakeResponse(200, json.dumps({"0": generated}))
 
         async def run():
             with s.db.local:
@@ -337,10 +515,10 @@ class TestGeminiOptimization(unittest.TestCase):
         valid_sentence = f"{ball['batter']} strikes a four off {ball['bowler']} to move India to {ball['total']}/{ball['wickets']}."
 
         async def bad_handler(*args, **kwargs):
-            return FakeResponse(200, f"{ball['batter']} drives a four through the covers off {ball['bowler']}.")
+            return FakeResponse(200, json.dumps({"1": f"{ball['batter']} drives a four through the covers off {ball['bowler']}."}))
 
         async def good_handler(*args, **kwargs):
-            return FakeResponse(200, valid_sentence)
+            return FakeResponse(200, json.dumps({"1": valid_sentence}))
 
         async def run():
             with s.db.local:
@@ -378,7 +556,7 @@ class TestGeminiOptimization(unittest.TestCase):
         async def handler(*args, **kwargs):
             nonlocal calls
             calls += 1
-            return FakeResponse(200, generated)
+            return FakeResponse(200, json.dumps({"0": generated}))
 
         async def run():
             with s.db.local:
@@ -475,7 +653,7 @@ class TestGeminiOptimization(unittest.TestCase):
         async def ok_handler(*args, **kwargs):
             nonlocal calls
             calls += 1
-            return FakeResponse(200, valid_sentence)
+            return FakeResponse(200, json.dumps({"0": valid_sentence}))
 
         async def run():
             with s.db.local:
@@ -515,16 +693,8 @@ class TestGeminiOptimization(unittest.TestCase):
         async def slow_handler(*args, json=None, **kwargs):
             nonlocal calls
             calls += 1
-            facts = __import__("json").loads(json["messages"][1]["content"])
             await release.wait()
-            if facts["extra"] == "wide":
-                return FakeResponse(200, f"{facts['bowler']} bowls a wide to {facts['batter']}, giving India 1 extra run.")
-            if facts["extra"] == "no-ball":
-                return FakeResponse(200, f"{facts['bowler']} bowls a no-ball to {facts['batter']}, adding 1 extra run for India.")
-            if facts["wicket"]:
-                return FakeResponse(200, f"Wicket for {facts['bowler']} as {facts['batter']} departs.")
-            outcome = "dot ball" if facts["runs"] == 0 else f"{facts['runs']} run" + ("s" if facts["runs"] != 1 else "")
-            return FakeResponse(200, f"{facts['batter']} gets {outcome} off {facts['bowler']} to put India at {facts['total']}/{facts['wickets']}.")
+            return commentary_reply(json)
 
         async def run():
             q1, q2 = asyncio.Queue(), asyncio.Queue()

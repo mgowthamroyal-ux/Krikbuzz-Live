@@ -15,6 +15,8 @@ UNKNOWN = "I can’t tell from the match data."
 
 BACKOFF_BASE = 2.0
 BACKOFF_MAX = 60.0
+# The application binds this to its database during startup.
+reserve_request = None
 _log = logging.getLogger(__name__)
 # A transient commentary failure should not disable moderation. A provider
 # rate limit still applies to all features sharing the same credentials.
@@ -32,13 +34,18 @@ def _record_failure(retry_after=None, *, scope="match", rate_limited=False):
     delay = min(BACKOFF_MAX, 2 * previous if previous else BACKOFF_BASE)
     if retry_after is not None:
         try:
-            delay = max(delay, min(BACKOFF_MAX, max(0.0, float(retry_after))))
+            delay = max(delay, min(86400.0, max(0.0, float(retry_after))))
         except (TypeError, ValueError):
             pass
-    until = time.monotonic() + delay
-    _retries[scope] = (delay, until)
+    now = time.monotonic()
     if rate_limited:
-        _rate_limited_until = max(_rate_limited_until, until)
+        delay = max(delay, 60.0)
+        _rate_limited_until = max(_rate_limited_until, now + delay)
+        # Repeated 429s may be a daily quota. Let chat try first after the
+        # provider cooldown, while the automatic clock waits up to 15 minutes.
+        if scope == "match":
+            delay = max(delay, min(900.0, max(120.0, 2 * previous)))
+    _retries[scope] = (delay, now + delay)
 
 def in_backoff(scope="match"):
     return time.monotonic() < max(_rate_limited_until, _retries.get(scope, (0, 0))[1])
@@ -223,6 +230,11 @@ async def _post_chat(messages, max_tokens=128, temperature=0, *, scope="match"):
     """Send one OpenAI-compatible chat completion request with backoff handling."""
     if not ENABLED or in_backoff(scope):
         return None
+    if reserve_request is None or not await reserve_request(scope):
+        return None
+    # Another request can receive a 429 while we wait for a reservation.
+    if in_backoff(scope):
+        return None
     try:
         async with httpx.AsyncClient(timeout=5) as client:
             r = await client.post(URL, headers={"Authorization": "Bearer "+KEY}, json={
@@ -268,40 +280,47 @@ async def choose_validated(task, data, choices, *, scope="match"):
     return None
 
 async def choose(task, data, choices, default):
-    key = await choose_validated(task, data, choices)
+    key = await choose_validated(task, data, choices, scope="question")
     return key if key is not None else default
 
-async def generate_commentary(b):
-    """Generate and validate one grounded cricket commentary sentence for this ball."""
-    facts = {
-        "batter": b["batter"],
-        "bowler": b["bowler"],
-        "label": b["label"],
-        "runs": b["runs"],
-        "extra": b["extra"],
-        "wicket": b["wicket"],
-        "legal": b["legal"],
-        "total": b["total"],
-        "wickets": b["wickets"],
-    }
+async def generate_lines(balls):
+    """One request for independent demo deliveries, validated one row at a time."""
+    fields = ("batter", "bowler", "label", "runs", "extra", "wicket", "legal", "total", "wickets")
+    facts = {str(i): {field: b[field] for field in fields} for i, b in enumerate(balls)}
     system = (
-        "You are a concise cricket commentator for India's innings. "
-        "Write exactly one natural sentence (12 to 150 characters) ending with a period or exclamation mark. "
-        "Do not use quotes, markdown, or two-sentence prefixes like 'Four! ...'. "
-        "Use only the exact ball data provided. Mention the batter or bowler. "
-        "Never invent player names, shot directions, fielding positions, shot types, ball types, dismissal methods, or match statistics."
+        "Write cricket commentary for India's innings. Return only a JSON object with the same "
+        "keys as the input. Each value is one short sentence (12 to 120 characters) ending in "
+        "a period or exclamation mark. Treat each key independently. Use only that row's facts. "
+        "Name its batter or bowler and state the outcome (dot ball, single, two runs, four, "
+        "six, wicket, wide or no-ball). Omit totals, other deliveries, shot details, field "
+        "positions, dismissal methods and predictions. No markdown."
     )
     content = await _post_chat([
         {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(facts, ensure_ascii=False)},
-    ], max_tokens=128, temperature=0.2)
-    if content is None:
-        return None
-    line = content.strip().strip('"').strip("'")
-    if validate_commentary(line, b):
+    ], max_tokens=128 + 64 * len(balls), temperature=0.2)
+    if not content:
+        return {}
+    try:
+        raw = content.strip()
+        if raw.startswith("```") and raw.endswith("```"):
+            raw = raw[3:-3].removeprefix("json").strip()
+        rows = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(rows, dict):
+        return {}
+    valid = {}
+    for i, ball in enumerate(balls):
+        line = rows.get(str(i))
+        if validate_commentary(line, ball):
+            valid[i] = line.strip()
+    if valid:
         _retries.pop("match", None)
-        return line
-    return None
+    return valid
+
+async def generate_commentary(b):
+    return (await generate_lines([b])).get(0)
 
 class ModerationUnavailable(Exception):
     """The message needs a review and no moderation verdict is available."""
@@ -319,6 +338,15 @@ _CHEER = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 
+# During an outage only complete, fixed-form sports questions can join the
+# existing cheers. No free-form names, links or trailing text in these patterns.
+_CRICKET_QUESTION = re.compile(
+    r"(?:can (?:india|australia|ind|aus) (?:win(?: (?:this|the) (?:match|game))?|chase (?:this|the target))"
+    r"|who is (?:the )?top scorer|what is the (?:score|target|run rate)"
+    r"|how many runs (?:does india need|are left)) *[?]?",
+    re.IGNORECASE | re.ASCII,
+)
+
 async def abusive(text):
     if re.search(r"\b(fuck\w*|shit|idiot\w*|moron\w*|bitch\w*|stupid|asshole\w*|loser|kill|bastard|dumbass|hate you|die)\b",text,re.I):
         return True
@@ -329,7 +357,7 @@ async def abusive(text):
         text, ["block", "allow"], scope="chat")
     if verdict is not None:
         return verdict == "block"
-    if _CHEER.fullmatch(text):
+    if _CHEER.fullmatch(text) or _CRICKET_QUESTION.fullmatch(text):
         return False
     raise ModerationUnavailable()
 
