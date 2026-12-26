@@ -413,6 +413,22 @@ def _chase_question(question):
     return text
 
 
+def _top_scorers(deliveries):
+    batters = Counter()
+    for ball in deliveries:
+        if not ball["extra"]:
+            batters[ball["batter"]] += ball["runs"]
+    if not batters:
+        return UNKNOWN
+    best = max(batters.values())
+    leaders = [name for name, score in batters.items() if score == best]
+    unit = "run" if best == 1 else "runs"
+    if len(leaders) == 1:
+        return f"{leaders[0]} leads India with {best} {unit}."
+    names = ", ".join(leaders[:-1]) + " and " + leaders[-1]
+    return f"{names} share the lead with {best} {unit} each."
+
+
 async def answer(question, deliveries):
     q = _chase_question(question)
     if not q or not deliveries:
@@ -434,19 +450,18 @@ async def answer(question, deliveries):
                             question,[k for k,_ in rules]+["unknown"],"unknown")
     n=b["legalBalls"]
     recent=deliveries[-2:]
-    batters=Counter()
-    for ball in deliveries:
-        if not ball["extra"]:
-            batters[ball["batter"]]+=ball["runs"]
-    leaders=batters.most_common(1)
     need=max(0,183-b['total'])
     answers={
         "unknown":UNKNOWN,
-        "top":f"{leaders[0][0]} leads India with {leaders[0][1]} runs." if leaders else UNKNOWN,
+        "top": _top_scorers(deliveries) if intent == "top" else UNKNOWN,
         "score":f"India are {b['total']}/{b['wickets']} after {n//6}.{n%6} overs. Australia finished on 182/6.",
         "target":f"India need {need} from {120-n} balls. Target 183." if n<120 and need>0 else "India have reached the target of 183.",
         "wickets":f"India have lost {b['wickets']} wickets and have {10-b['wickets']} in hand.",
         "rates":f"Current rate {6*b['total']/max(1,n):.2f}. Required rate {6*need/max(1,120-n):.2f}." if n<120 and need>0 else f"Current rate {6*b['total']/max(1,n):.2f}. Target reached.",
         "recent":f"India scored {sum(x['runs'] for x in recent)} runs in the last {len(recent)} deliveries."
     }
-    return {"answer":answers[intent], "refs":[x["seq"] for x in recent] if intent=="recent" else []}
+    reply = answers[intent]
+    # The header keeps updating. Label the reply with the same stored ball used above.
+    if reply != UNKNOWN and intent != "score":
+        reply += f" (IND {b['total']}/{b['wickets']} at {n//6}.{n%6} overs)"
+    return {"answer": reply, "refs": [x["seq"] for x in recent] if intent == "recent" else []}

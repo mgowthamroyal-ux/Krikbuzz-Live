@@ -201,10 +201,11 @@ The entries below summarize development requests and the checks used to evaluate
 | ChatGPT / Codex | Investigated greetings rejected during AI failures and updated chat moderation. | Simulated provider limits, timeouts and invalid responses. Checked delivery in two local browser sessions and verified that blocked messages stayed out of chat. |
 | ChatGPT / Codex | Reproduced a WebSocket cleanup race and protected the final wait for the send and receive tasks. | Added a regression test that failed before the fix. Checked repeated disconnects and verified that the host can still cancel the connection. |
 | ChatGPT / Codex | Investigated provider rate limits, grouped commentary by over and added a persistent request budget. | Used a simulated provider to check both demo loops, partial replies, the chat fallback, and recovery after a rate limit. Tested database restarts with SQLite and local PostgreSQL. |
+| ChatGPT / Codex | Added the score and over to match answers and included batters tied for the lead. | Replayed all 124 deliveries and checked the leading batters, six ties and refusals to predict a winner. |
 
 ## Gemini AI Integration
 
-**Which match can I ask about?** The assistant uses the current India chase. Try “Who is the top scorer?”, “What did I miss?” or “How many runs does India need?”. The recap covers the last two deliveries. A vocabulary check rejects unsupported names, dates and other match contexts before keyword matching or model classification. This deliberately limits phrasing. If the app declines a valid question, try one of the suggested prompts.
+**Which match can I ask about?** The assistant uses the current India chase. Try “Who is the top scorer?”, “What did I miss?” or “How many runs does India need?”. The recap covers the last two deliveries. The live header keeps updating while each answer shows the score and over it used. The top scorer answer includes everyone tied for the lead. A vocabulary check rejects unsupported names, dates and other match contexts before keyword matching or model classification. This deliberately limits phrasing. If the app declines a valid question, try one of the suggested prompts.
 
 The match clock saves and broadcasts each ball before doing any AI work. The scoreboard keeps moving during slow responses or outages.
 
@@ -237,7 +238,7 @@ Run from the project root in PowerShell.
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-- Local runs on Python 3.12 and 3.14 passed 46 tests. The two tests in `test_storage.py` check match data, fan data and the request budget across restarts. The 29 tests in `test_krikbuzz.py` exercise the demo, access controls, AI behavior, chat recovery and PWA. The 15 tests in `test_cricket_scores.py` cover the feed, scorecards, failure recovery and Windows UTF-8 handling. Mocked responses allow these tests to run without live provider credentials.
+- Local runs on Python 3.12 and 3.14 passed 48 tests. The two tests in `test_storage.py` check match data, fan data and the request budget across restarts. The 31 tests in `test_krikbuzz.py` exercise the demo, access controls, AI behavior, chat recovery and PWA. The 15 tests in `test_cricket_scores.py` cover the feed, scorecards, failure recovery and Windows UTF-8 handling. Mocked responses allow these tests to run without live provider credentials.
 - **WebSocket disconnects.** On Linux with Python 3.14.10 and Starlette 1.11.2, a local stress run reproduced 96 cancellation errors in 1,000 test connections before the fix. After the change, all 2,000 connections closed cleanly. The test client replayed two deliveries per connection and received a chat event on alternate connections. The new regression test forces host cancellation during cleanup.
 - **Syntax checks:** `node --check dist/app.js` (`0`), `node --check dist/sw.js` (`0`), `py_compile` on the Python modules (`0`).
 

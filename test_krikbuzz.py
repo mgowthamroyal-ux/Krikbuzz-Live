@@ -219,6 +219,32 @@ class TestMatch(unittest.TestCase):
         for text in ("last 2 balls", "last two deliveries", "What did I miss?"):
             self.assertEqual(ask(text)["refs"], [107,108])
 
+    def test_top_scorers_at_different_points_in_the_chase(self):
+        # After the header advances, the answer must still identify its own score.
+        async def check():
+            balls = [s.event(i, 1, i + 1) for i in range(55)]
+            for count, expected, score in (
+                (34, "Vihaan leads India with 17 runs.", "44/1 at 5.2"),
+                (36, "Vihaan leads India with 18 runs.", "45/1 at 5.4"),
+                (39, "Vihaan and Dev share the lead with 18 runs each.", "54/1 at 6.1"),
+                (55, "Vihaan leads India with 26 runs.", "74/2 at 8.5"),
+            ):
+                with self.subTest(deliveries=count):
+                    result = await s.match_ai.answer("top scorer", balls[:count])
+                    self.assertEqual(result, {"answer": f"{expected} (IND {score} overs)", "refs": []})
+
+        self.client.portal.call(check)
+
+    def test_ask_labels_match_the_stored_score(self):
+        for question in ("Who is the top scorer?", "What is India's target?",
+                         "How many wickets are left?", "Required run rate?", "What did I miss?"):
+            with self.subTest(question=question):
+                result = self.client.post(self.base+"ask", json={"question":question}).json()
+                self.assertIn("(IND 156/4 at 17.2 overs)", result["answer"])
+        self.step(5)
+        result = self.client.post(self.base+"ask", json={"question":"What is India's target?"}).json()
+        self.assertEqual(result["answer"], "India need 21 from 11 balls. Target 183. (IND 162/4 at 18.1 overs)")
+
     def test_ask_refuses_other_matches_before_keyword_or_model(self):
         # A model defaulting to 'score' cannot turn an unrelated question into a total.
         with patch.object(s.match_ai, "choose", return_value="score") as choose:
