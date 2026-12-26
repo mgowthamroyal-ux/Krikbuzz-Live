@@ -19,7 +19,8 @@ let session=server?local.get('session',null):{user:{name:'Gowtham',id:0}};
 let leaders=server?[]:structuredClone(defaults), chat=server?[]:local.get('chat',seedChat);
 let balls=[],fixture=[], current=0, selected='6-10',picks={}, screen='',running=server,timer,notifyTimer,rateTimer;
 let ws,backoff=400,disconnected=false,disconnectAt=0,noticeTimeout,seq=0,loading=false;
-let offline=server&&!navigator.onLine,lastSavedAt=0,saveTimer,reconnectTimer,offlineDB;
+// Pause online actions until the match stream confirms replay is complete.
+let offline=server,lastSavedAt=0,saveTimer,reconnectTimer,offlineDB;
 const OFFLINE_DB='krikbuzz-offline',OFFLINE_STORE='scorecard',OFFLINE_KEY='demo-latest';
 function openOfflineDB(){
   if(!server||!('indexedDB' in window))return Promise.resolve(null);
@@ -78,8 +79,9 @@ function formatUpdatedTime(ms){
   return sameDay?time:d.toLocaleDateString([],{month:'short',day:'numeric'})+', '+time;
 }
 function offlineBannerText(){
-  return lastSavedAt&&balls.length
-    ?'Offline · Saved scorecard · Updated '+formatUpdatedTime(lastSavedAt)
+  const updated=last()?.createdAt||lastSavedAt;
+  return updated&&balls.length
+    ?'Offline · Saved scorecard · Updated '+formatUpdatedTime(updated)
     :'Offline · No saved scorecard yet';
 }
 function syncOfflineControls(){
@@ -96,11 +98,22 @@ function setOffline(value){
   $('#liveText').textContent=offline?'OFFLINE':'LIVE DEMO';
   $('#play').title=offline?'View saved scorecard':'Open live scorecard';
   $('#play').setAttribute('aria-label',$('#play').title);
+  // The opening image includes a painted LIVE label. Use real text while offline.
   if(offline){
+    $('#hero').classList.remove('opening');
     connection(offlineBannerText());
+    if(!balls.length){
+      $('#need').textContent='No saved scorecard yet';
+      $('#feed').innerHTML='<p class="muted">Reconnect to load deliveries.</p>';
+    }
   }
-  renderPicks();
+  if(last())renderScore();else renderPicks();
   syncOfflineControls();
+}
+function lostFeed(){
+  if(disconnected)return;
+  disconnectAt=seq;disconnected=true;
+  setOffline(true);
 }
 const last=()=>balls.at(-1);
 const nextOver=()=>(last()?.over||0)+1;
@@ -118,9 +131,9 @@ function connection(text,temporary=false){
   const el=$('#connection');el.classList.toggle('example',!server&&text==='Back online · 2 missed balls restored');el.hidden=!text;$('span',el).textContent=text;
   if(temporary)noticeTimeout=setTimeout(()=>el.hidden=true,7500);
 }
-async function api(path,data){
-  if(server&&offline)throw Error('You are offline. Reconnect to continue.');
-  const r=await fetch('/api/'+path,{method:data?'POST':'GET',headers:{'Content-Type':'application/json',...(session?.token?{Authorization:'Bearer '+session.token}:{})},body:data?JSON.stringify(data):undefined});
+async function api(path,data,signal){
+  if(server&&offline&&path!=='matches')throw Error('You are offline. Reconnect to continue.');
+  const r=await fetch('/api/'+path,{signal,method:data?'POST':'GET',headers:{'Content-Type':'application/json',...(session?.token?{Authorization:'Bearer '+session.token}:{})},body:data?JSON.stringify(data):undefined});
   const payload=await r.json();
   if(!r.ok){
     if(r.status===401&&session){session=null;local.set('session',null);updateProfile()}
@@ -154,18 +167,19 @@ function renderScore(){
   if(screen==='scorecard')scorecard();
 }
 function renderPicks(){
+  const syncing=offline&&!disconnected;
   const over=nextOver(),pick=picks[over],finished=over>20,locked=finished||!!pick||loading||offline;
   for(const panel of $$('.prediction')){
     const find=q=>$(q,panel);
     find('h1').textContent=finished?'Final over':'Predict over '+over;
-    find('.tag').textContent=offline?'Offline':finished?'Closed':pick?'Saved':'Next over';
+    find('.tag').textContent=syncing?'Syncing':offline?'Offline':finished?'Closed':pick?'Saved':'Next over';
     find('.prompt').innerHTML=finished?'All predictions for this chase are closed.':'How many runs will India score<span class="desktop"> in the next over</span>?';
     $$('[data-bucket]',panel).forEach(el=>{
       el.setAttribute('aria-pressed',el.dataset.bucket===(pick?.bucket||selected));el.disabled=locked;
     });
     find('.submit').disabled=locked;
-    find('.submit span').textContent=offline?'Offline · paused':finished?'Picks closed':pick?'Prediction saved':loading?'Saving…':'Submit prediction';
-    find('p:last-child').textContent=offline?'Viewing saved scorecard offline. Reconnect to predict.':finished?'The next demo chase starts automatically.':pick?'Your pick is in. Watch the next over.':'One pick per fan. Locks when the over starts.';
+    find('.submit span').textContent=syncing?'Connecting…':offline?'Offline · paused':finished?'Picks closed':pick?'Prediction saved':loading?'Saving…':'Submit prediction';
+    find('p:last-child').textContent=syncing?'Waiting for the match feed.':offline?'Viewing saved scorecard offline. Reconnect to predict.':finished?'The next demo chase starts automatically.':pick?'Your pick is in. Watch the next over.':'One pick per fan. Locks when the over starts.';
   }
   if(screen==='predictions')renderHistory();
 }
@@ -274,7 +288,7 @@ async function ask(question){
     if(!waiting.isConnected)return;
     waiting.remove();
     bubble(data.answer,false,data.refs?balls.filter(x=>data.refs.includes(x.seq)):/miss|recent|last two|recap/i.test(question)?refs:[]);
-  }catch(e){if(waiting.isConnected)waiting.textContent=e.message}finally{submit.disabled=false}
+  }catch(e){if(waiting.isConnected)waiting.textContent=e.message}finally{submit.disabled=offline}
 }
 let chatTimes=[];
 async function say(f){
@@ -291,7 +305,7 @@ async function say(f){
       chat.push({name:'Gowtham',text,me:true});chat=chat.slice(-100);local.set('chat',chat);renderChat();
     }
     input.value='';
-  }catch(e){notify(e.message)}finally{input.disabled=false;if(btn)btn.disabled=false;if(f.isConnected)input.focus()}
+  }catch(e){notify(e.message)}finally{input.disabled=offline;if(btn)btn.disabled=offline;if(f.isConnected&&!offline)input.focus()}
 }
 function receiveChat(msg){
   if(chat.some(a=>a.id===msg.id))return;
@@ -398,7 +412,7 @@ document.addEventListener('submit',async e=>{
     try{
       session=await api('auth/'+(f.dataset.signup==='true'?'signup':'login'),Object.fromEntries(new FormData(f)));
       local.set('session',session);updateProfile();await loadExtras();openScreen('home');notify('Signed in as '+session.user.name);
-    }catch(e){notify(e.message)}finally{btn.disabled=false}
+    }catch(e){notify(e.message)}finally{btn.disabled=offline}
   }else if(f.id==='askForm'){
     const q=f.elements.text.value;f.elements.text.value='';await ask(q);
   }else await say(f);
@@ -417,31 +431,43 @@ async function loadExtras(){
 function onBall(b){
   if(b.seq<=seq)return;
   if(seq&&b.seq!==seq+1){if(ws)ws.close();return}
-  if(b.cycle!==last()?.cycle){balls=[];picks={};selected='6-10'}
+  if(b.position===0||b.cycle!==last()?.cycle){balls=[];picks={};selected='6-10'}
   seq=b.seq;balls.push(b);renderScore();scheduleSave();
 }
 function connect(){
-  if(server&&!navigator.onLine){setOffline(true);return}
+  if(!navigator.onLine){lostFeed();return}
   if(ws&&(ws.readyState===0||ws.readyState===1))return;
   clearTimeout(reconnectTimer);
   const url=new URL('/ws',location.href);url.protocol=location.protocol==='https:'?'wss:':'ws:';
   url.search=new URLSearchParams({matchId:'demo',since:seq,ui:'1'});
   const socket=new WebSocket(url);
   ws=socket;
+  // A connection can hang even when the browser reports a network.
+  let timeout;
+  function waitForReady(){
+    clearTimeout(timeout);
+    timeout=setTimeout(()=>{if(ws===socket){lostFeed();socket.close()}},12000);
+  }
+  waitForReady();
   socket.onmessage=e=>{
+    if(ws!==socket||!navigator.onLine||socket.readyState!==WebSocket.OPEN)return;
     const msg=JSON.parse(e.data);
-    if(msg.type==='ball')onBall(msg);
+    if(msg.type==='ball'){
+      if(offline)waitForReady();
+      onBall(msg);
+    }
     if(msg.type==='chat')receiveChat(msg);
     if(msg.type==='commentary'){
       const ball=balls.find(x=>x.seq===msg.seq);
       if(ball){ball.commentary=msg.text;renderScore();scheduleSave()}
     }
     if(msg.type==='ready'){
+      clearTimeout(timeout);
       backoff=400;
-      const missed=seq-disconnectAt;
-      if(offline)setOffline(false);
-      connection(disconnected?'Back online · '+missed+' missed '+(missed===1?'ball':'balls')+' restored':'',true);
+      const recovered=disconnected,missed=seq-disconnectAt;
       disconnected=false;
+      setOffline(false);
+      connection(recovered?'Back online · '+missed+' missed '+(missed===1?'ball':'balls')+' restored':'',true);
       clearTimeout(saveTimer);saveOfflineSnapshot();
       loadExtras().catch(err=>{if(!offline)notify(err.message)});
     }
@@ -455,15 +481,11 @@ function connect(){
     }
   };
   socket.onclose=()=>{
+    clearTimeout(timeout);
     if(ws!==socket)return;
     ws=null;
-    if(!disconnected)disconnectAt=seq;
-    disconnected=true;
-    if(!navigator.onLine){
-      setOffline(true);
-      return;
-    }
-    connection('Reconnecting · Restoring missed balls…');
+    lostFeed();
+    if(!navigator.onLine)return;
     reconnectTimer=setTimeout(connect,backoff);backoff=Math.min(backoff*2,8000);
   };
 }
@@ -473,38 +495,37 @@ async function init(){
     if('serviceWorker' in navigator){
       navigator.serviceWorker.register('/sw.js',{scope:'/'}).catch(()=>{});
     }
-    addEventListener('offline',()=>{
-      if(!disconnected)disconnectAt=seq;
-      disconnected=true;
-      clearTimeout(reconnectTimer);
-      setOffline(true);
-      if(ws){try{ws.close()}catch{}}
-    });
-    addEventListener('online',()=>{
-      setOffline(false);
-      backoff=400;
-      connection('Reconnecting · Restoring missed balls…');
-      connect();
-    });
-    $('#hero').classList.remove('opening');$('#runs').textContent='—';$('#need').textContent='Connecting to the match…';
+    $('#hero').classList.remove('opening');
+    $('#liveText').textContent='SYNCING';
+    $('#overs').textContent='';
+    for(const id of ['runs','crr','rrr'])$('#'+id).textContent='—';
+    $('#need').textContent='Connecting to the match…';
+    syncOfflineControls();renderPicks();
     const saved=await loadOfflineSnapshot();
     if(saved&&Array.isArray(saved.balls)&&saved.balls.length){
       balls=saved.balls;seq=saved.seq||balls.at(-1).seq;lastSavedAt=saved.updatedAt||Date.now();
       renderScore();
     }
-    if(!navigator.onLine){
-      disconnected=true;disconnectAt=seq;
-      setOffline(true);
-      return;
+    // Never call a saved score live until the server finishes replaying the gap.
+    if(navigator.onLine){
+      connection('Connecting to the match…');
+      try{
+        const state=(await api('matches',undefined,AbortSignal.timeout?.(5000))).matches[0].latest;
+        if(!balls.length||state.seq<seq||state.cycle>last()?.cycle){
+          // Keep the saved card readable until the first replacement ball arrives.
+          seq=state.seq-state.position-1;
+        }
+      }catch{lostFeed()}
     }
-    setOffline(false);
-    connection('Connecting to the match…');
-    try{
-      const state=(await api('matches')).matches[0].latest;
-      if(!balls.length||state.seq<seq||state.cycle>last()?.cycle){
-        balls=[];seq=state.seq-state.position-1;
-      }
-    }catch{/* Keep saved snapshot and reconnect from seq if initial HTTP snapshot fails. */}
+    addEventListener('offline',()=>{
+      clearTimeout(reconnectTimer);
+      lostFeed();
+      if(ws)ws.close();
+    });
+    addEventListener('online',()=>{
+      backoff=400;
+      connect();
+    });
     connect();
   }else{
     try{

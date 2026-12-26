@@ -202,6 +202,7 @@ The entries below summarize development requests and the checks used to evaluate
 | ChatGPT / Codex | Reproduced a WebSocket cleanup race and protected the final wait for the send and receive tasks. | Added a regression test that failed before the fix. Checked repeated disconnects and verified that the host can still cancel the connection. |
 | ChatGPT / Codex | Investigated provider rate limits, grouped commentary by over and added a persistent request budget. | Used a simulated provider to check both demo loops, partial replies, the chat fallback, and recovery after a rate limit. Tested database restarts with SQLite and local PostgreSQL. |
 | ChatGPT / Codex | Added the score and over to match answers and included batters tied for the lead. | Replayed all 124 deliveries and checked the leading batters, six ties and refusals to predict a winner. |
+| ChatGPT / Codex | Fixed a saved score showing as live when the browser reported a connection but the match feed was unreachable. | Reproduced the issue at 166/4, opened the scorecard offline and checked ordered replay in Chromium. |
 
 ## Gemini AI Integration
 
@@ -221,9 +222,9 @@ The match clock saves and broadcasts each ball before doing any AI work. The sco
 ## Offline PWA & Voice Features
 
 - **Installable PWA:** Includes `dist/manifest.webmanifest` (`display: "standalone"`), `dist/assets/icon-192.png`, `dist/assets/icon-512.png`, `dist/assets/k.svg`, and `apple-touch-icon`.
-- **App-shell caching only:** `dist/sw.js` precaches the static UI, fonts, icons, and images (`krikbuzz-shell-v5`). It never intercepts or caches `/api/*`, `/ws`, non-`GET`, cross-origin, or `Authorization` requests.
+- **App-shell caching only:** `dist/sw.js` precaches the static UI, fonts, icons, and images (`krikbuzz-shell-v6`). It never intercepts or caches `/api/*`, `/ws`, non-`GET`, cross-origin, or `Authorization` requests.
 - **Offline scorecard:** `dist/app.js` saves actual received deliveries (never credentials, tokens, or private user data) to IndexedDB (`krikbuzz-offline`). Reopening offline displays the saved scorecard, an **`OFFLINE`** badge, and the exact last-updated timestamp while disabling predictions, chat, *Ask the Match*, sign-in submit, and admin simulation.
-- **Auto-reconnect:** When connectivity returns, the client cancels backoff timers, reconnects a single WebSocket with `since=<saved_seq>`, restores missed deliveries in order without duplicates, and re-enables online features.
+- **Auto-reconnect.** The browser can report a network connection even when the match server is unreachable. A failed match request or lost socket puts the demo into offline mode. The client retries with the last sequence number and waits for the server’s `ready` message after replay before marking the score live and enabling online actions.
 - **Voice Ask the Match:** When the browser supports `SpeechRecognition` or `webkitSpeechRecognition`, a microphone button populates the *Ask the Match* input using `en-IN` recognition (guarded while offline).
 
 ---
@@ -285,6 +286,10 @@ With a valid response for every row, the first 124 deliveries needed 20 model ca
 - All `3` PWA icons and all `13 / 13` precached shell assets verified on disk and via HTTP `200`.
 
 ### Browser verification
+
+To test offline access, open the demo online in a regular browser window and wait for two deliveries. Disconnect, reload the same address, and open the scorecard. Check for the saved score, the update time and disabled prediction and chat controls. Reconnect and watch the score advance. The public cricket feed requires a working connection.
+
+In local Chromium tests, the desktop client restored 166/4 at 18.4 overs while offline even when `navigator.onLine` stayed true. The phone layout also restored the saved card offline. Both clients received two missed deliveries in order and resumed live updates.
 
 A local Chromium check opened the scorecard and Ask the Match at widths of 320, 390 and 1440 pixels. At 390 pixels, reopening offline restored the saved score of 162/4. Reconnecting restored two missed balls. Microphone recognition and install prompts still need checks on a supported device.
 
